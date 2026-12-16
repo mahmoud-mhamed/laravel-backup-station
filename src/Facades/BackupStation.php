@@ -6,7 +6,7 @@ use Illuminate\Support\Facades\Facade;
 use MahmoudMhamed\BackupStation\BackupStationService;
 
 /**
- * @method static array runBackup(?string $connection = null, ?string $note = null)
+ * @method static array runBackup(string|array|null $connection = null, ?string $note = null)
  * @method static array loadMetadata()
  * @method static bool deleteBackup(string $id)
  * @method static array rename(string $id, string $newName)

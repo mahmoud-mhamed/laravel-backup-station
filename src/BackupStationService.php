@@ -671,6 +671,8 @@ class BackupStationService
      *   tables_data:      string[] — tables to dump INSERT rows for
      *   tables / mode:    legacy — converted to the two arrays above
      *   exclude:          string[] — global exclude (mysqldump --ignore-table)
+     *   without_data:     string[] — tables whose rows are left out but whose structure is kept;
+     *                     databases that don't have the table are dumped as usual
      *   archive:          'zip'|'gzip'|'none' — format for this run (see archiveFormatOptions())
      */
     protected const RUN_OVERRIDE_DEFAULTS = [
@@ -678,6 +680,7 @@ class BackupStationService
         'tables_data' => null,
         'tables' => [],
         'exclude' => [],
+        'without_data' => [],
         'mode' => 'full',
         'archive' => null,
     ];
@@ -686,6 +689,9 @@ class BackupStationService
 
     /** The run whose progress is being recorded, while runBackup() works. */
     protected ?BackupRun $run = null;
+
+    /** Saved as `group_id` on every backup of a run that covers several databases. */
+    protected ?string $groupId = null;
 
     /** Connection being backed up, for the fatal-error handler. */
     protected ?array $runCurrent = null;
@@ -706,6 +712,8 @@ class BackupStationService
     }
 
     /**
+     * @param string|string[]|null $connection One database, several, or every
+     *                                         connection in scope (null).
      * @param bool $scheduled True for automatic (scheduler-triggered) runs —
      *                        only these respect the backup-scope settings
      *                        (exclusions / "only" restriction). Manual runs
@@ -713,7 +721,7 @@ class BackupStationService
      * @param string|null $runId A run from createRun(); without one, a new
      *                           run is recorded when progress is on.
      */
-    public function runBackup(?string $connection = null, ?string $note = null, array $overrides = [], bool $scheduled = false, ?string $runId = null): array
+    public function runBackup(string|array|null $connection = null, ?string $note = null, array $overrides = [], bool $scheduled = false, ?string $runId = null): array
     {
         // From the defaults, not the previous run's values: the service is a
         // singleton, so in a long-lived queue worker one run's table
@@ -725,9 +733,12 @@ class BackupStationService
         }
 
         try {
-            $connections = array_values(array_filter($connection
-                ? [$connection]
-                : $this->connectionsForRun($scheduled)));
+            $explicit = array_values(array_unique(array_filter((array) $connection)));
+            $connections = $explicit ?: array_values(array_filter($this->connectionsForRun($scheduled)));
+
+            $this->groupId = count($connections) > 1
+                ? ($this->run?->id() ?? now()->utc()->format('Ymd-His') . '-' . bin2hex(random_bytes(4)))
+                : null;
 
             $this->run?->begin($connections, $this->run ? $this->connectionLabels() : []);
 
@@ -762,7 +773,7 @@ class BackupStationService
                     // multi-connection run, one broken database (e.g. a stale
                     // tenant) must not abort the remaining backups — the failure
                     // is already recorded in metadata and notified above.
-                    if ($connection) {
+                    if (count($explicit) === 1) {
                         throw $e;
                     }
 
@@ -793,9 +804,43 @@ class BackupStationService
             throw $e;
         } finally {
             $this->run = null;
+            $this->groupId = null;
             $this->runCurrent = null;
             $this->fatalReserve = null;
         }
+    }
+
+    /**
+     * Backups created together by one run over several databases, newest
+     * first. `count` and `size` cover the successful ones.
+     *
+     * @return array<string,array{id:string, created_at:string, count:int, failed:int, size:int, note:?string}>
+     */
+    public function backupGroups(?array $entries = null): array
+    {
+        $groups = [];
+        foreach ($entries ?? $this->loadMetadata() as $e) {
+            $id = $e['group_id'] ?? null;
+            if (!$id) {
+                continue;
+            }
+
+            $created = (string) ($e['created_at'] ?? '');
+            $groups[$id] ??= ['id' => $id, 'created_at' => $created, 'count' => 0, 'failed' => 0, 'size' => 0, 'note' => null];
+            if (strcmp($created, $groups[$id]['created_at']) < 0) {
+                $groups[$id]['created_at'] = $created;
+            }
+            $groups[$id]['note'] ??= ($e['note'] ?? null) ?: null;
+            if (($e['status'] ?? null) === 'success') {
+                $groups[$id]['count']++;
+                $groups[$id]['size'] += (int) ($e['size'] ?? 0);
+            } else {
+                $groups[$id]['failed']++;
+            }
+        }
+        uasort($groups, fn ($a, $b) => strcmp($b['created_at'], $a['created_at']));
+
+        return $groups;
     }
 
     protected function openRun(?string $runId, bool $scheduled, ?string $note): ?BackupRun
@@ -885,7 +930,11 @@ class BackupStationService
                     // excluded ones.
                     [$structureTables, $dataTables, $exclude] = $this->resolveTableSelection($connection);
                     $names = ($structureTables || $dataTables) ? $dataTables : array_keys($sizes);
-                    $names = array_diff(array_intersect($names, array_keys($sizes)), $exclude);
+                    $names = array_diff(
+                        array_intersect($names, array_keys($sizes)),
+                        $exclude,
+                        $this->tablesWithoutData($connection)
+                    );
 
                     return [
                         'bytes' => array_sum(array_map(fn ($n) => $sizes[$n], $names)),
@@ -955,6 +1004,7 @@ class BackupStationService
         $id = (string) Str::uuid();
         $this->appendMetadata([
             'id' => $id,
+            'group_id' => $this->groupId,
             'connection' => $conn,
             'database' => $connCfg['database'] ?? null,
             'driver' => $connCfg['driver'] ?? null,
@@ -1274,7 +1324,10 @@ class BackupStationService
         }
 
         [$structureTables, $dataTables] = $this->resolveTableSelection($connection);
-        $structureOnly = array_values(array_diff($structureTables, $dataTables));
+        $structureOnly = array_values(array_unique(array_merge(
+            array_diff($structureTables, $dataTables),
+            $this->tablesWithoutData($connection)
+        )));
         if (!$structureOnly) {
             return $note;
         }
@@ -1314,10 +1367,11 @@ class BackupStationService
 
         try {
             $this->run?->stage('dumping');
+            $withoutData = $this->tablesWithoutData($connection);
             match ($driver) {
-                'mysql', 'mariadb' => $this->dumpMysql($config, $rawTemp, $compressDuringDump),
-                'pgsql', 'postgres' => $this->dumpPostgres($config, $rawTemp, $compressDuringDump),
-                'sqlite' => $this->dumpSqlite($config, $rawTemp, $compressDuringDump),
+                'mysql', 'mariadb' => $this->dumpMysql($config, $rawTemp, $compressDuringDump, $withoutData),
+                'pgsql', 'postgres' => $this->dumpPostgres($config, $rawTemp, $compressDuringDump, $withoutData),
+                'sqlite' => $this->dumpSqlite($config, $rawTemp, $compressDuringDump, $withoutData),
                 default => throw new RuntimeException("Unsupported driver [{$driver}]."),
             };
 
@@ -1347,6 +1401,7 @@ class BackupStationService
 
         $entry = [
             'id' => (string) Str::uuid(),
+            'group_id' => $this->groupId,
             'connection' => $connection,
             'database' => $database,
             'driver' => $driver,
@@ -1583,7 +1638,7 @@ class BackupStationService
     /* Database dump implementations                                         */
     /* -------------------------------------------------------------------- */
 
-    protected function dumpMysql(array $config, string $output, bool $compress): void
+    protected function dumpMysql(array $config, string $output, bool $compress, array $withoutData = []): void
     {
         $bin = $this->resolveBinary('mysqldump');
         $opts = (array) config('backup-station.mysqldump_options', []);
@@ -1614,9 +1669,23 @@ class BackupStationService
 
         if (empty($bothTables) && empty($structureOnly) && empty($dataOnly)) {
             // No selection ⇒ full database dump (backward compat).
+            $withoutData = array_values(array_diff($withoutData, $exclude));
             try {
-                $this->withDumpOutput($output, $compress, function (callable $writer) use ($baseArgs, $database) {
-                    $this->streamDumpCommand(array_merge($baseArgs, [$database]), $writer);
+                $this->withDumpOutput($output, $compress, function (callable $writer) use ($baseArgs, $database, $withoutData) {
+                    $ignore = [];
+                    if ($withoutData) {
+                        // Structure first, so a view that reads one of these
+                        // tables finds it when the dump is restored.
+                        $writer("\n-- ----- Structure only -----\n");
+                        $this->streamDumpCommand(array_merge(
+                            $baseArgs,
+                            ['--no-data', '--skip-routines', '--skip-events', $database],
+                            $withoutData
+                        ), $writer);
+                        $writer("\n-- ----- Everything else -----\n");
+                        $ignore = array_map(fn ($t) => '--ignore-table=' . $database . '.' . $t, $withoutData);
+                    }
+                    $this->streamDumpCommand(array_merge($baseArgs, $ignore, [$database]), $writer);
                 });
             } finally {
                 @unlink($defaultsFile);
@@ -1656,15 +1725,53 @@ class BackupStationService
      */
     protected function resolveTableSelection(?string $connection = null): array
     {
-        $sanitize = function (array $list): array {
-            $out = [];
-            foreach ($list as $t) {
-                $t = trim((string) $t);
-                if ($t === '' || !preg_match('/^[A-Za-z0-9_]+$/', $t)) continue;
-                $out[] = $t;
-            }
-            return array_values(array_unique($out));
-        };
+        [$structure, $data, $exclude] = $this->requestedTableSelection();
+
+        return [
+            $structure,
+            array_values(array_diff($data, $this->sanitizeTableNames((array) ($this->runOverrides['without_data'] ?? [])))),
+            $exclude,
+        ];
+    }
+
+    /**
+     * The run's `without_data` tables that exist in this database.
+     *
+     * @return string[]
+     */
+    protected function tablesWithoutData(string $connection): array
+    {
+        $tables = $this->sanitizeTableNames((array) ($this->runOverrides['without_data'] ?? []));
+
+        return $tables
+            ? array_values(array_intersect($tables, array_column($this->listTables($connection), 'name')))
+            : [];
+    }
+
+    /** Table the Run dialog's "Without activity log data" option applies to. */
+    public function activityLogTable(): string
+    {
+        return (string) (config('backup-station.activity_log_table')
+            ?: config('activitylog.table_name')
+            ?: 'activity_log');
+    }
+
+    /** @return string[] */
+    protected function sanitizeTableNames(array $list): array
+    {
+        $out = [];
+        foreach ($list as $t) {
+            $t = trim((string) $t);
+            if ($t === '' || !preg_match('/^[A-Za-z0-9_]+$/', $t)) continue;
+            $out[] = $t;
+        }
+        return array_values(array_unique($out));
+    }
+
+    /** The selection as asked for, before `without_data` is applied. */
+    protected function requestedTableSelection(): array
+    {
+        $sanitize = fn (array $list): array => $this->sanitizeTableNames($list);
 
         $structure = $this->runOverrides['tables_structure'] ?? null;
         $data = $this->runOverrides['tables_data'] ?? null;
@@ -1721,7 +1828,7 @@ class BackupStationService
         return $path;
     }
 
-    protected function dumpPostgres(array $config, string $output, bool $compress): void
+    protected function dumpPostgres(array $config, string $output, bool $compress, array $withoutData = []): void
     {
         $bin = $this->resolveBinary('pg_dump');
         [$structureTables, $dataTables, $exclude] = $this->resolveTableSelection($config['connection'] ?? null);
@@ -1744,6 +1851,7 @@ class BackupStationService
         $dataOnly = array_values(array_diff($dataTables, $structureTables));
 
         if (empty($bothTables) && empty($structureOnly) && empty($dataOnly)) {
+            foreach ($withoutData as $t) $baseArgs[] = '--exclude-table-data=' . $t;
             $this->withDumpOutput($output, $compress, function (callable $writer) use ($baseArgs, $env) {
                 $this->streamDumpCommand($baseArgs, $writer, $env);
             });
@@ -1770,7 +1878,7 @@ class BackupStationService
         });
     }
 
-    protected function dumpSqlite(array $config, string $output, bool $compress): void
+    protected function dumpSqlite(array $config, string $output, bool $compress, array $withoutData = []): void
     {
         $bin = $this->resolveBinary('sqlite3');
         $dbPath = $config['database'] ?? '';
@@ -1779,9 +1887,25 @@ class BackupStationService
             throw new RuntimeException("SQLite database not found at [{$dbPath}].");
         }
 
-        $this->withDumpOutput($output, $compress, function (callable $writer) use ($bin, $dbPath) {
-            $this->streamDumpCommand([$bin, $dbPath, '.dump'], $writer);
-        });
+        // `.dump` can't leave out one table's rows, so dump a copy without them.
+        $copy = null;
+        try {
+            if ($withoutData) {
+                $copy = $this->newTempPath('copy_' . bin2hex(random_bytes(8)) . '.sqlite');
+                $ignoreOutput = static function (string $data): void {};
+                $this->streamDumpCommand([$bin, $dbPath, ".backup '" . str_replace("'", "''", $copy) . "'"], $ignoreOutput);
+                foreach ($withoutData as $t) {
+                    $this->streamDumpCommand([$bin, $copy, 'DELETE FROM "' . $t . '";'], $ignoreOutput);
+                }
+            }
+
+            $source = $copy ?? $dbPath;
+            $this->withDumpOutput($output, $compress, function (callable $writer) use ($bin, $source) {
+                $this->streamDumpCommand([$bin, $source, '.dump'], $writer);
+            });
+        } finally {
+            if ($copy !== null && file_exists($copy)) @unlink($copy);
+        }
     }
 
     /**

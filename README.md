@@ -24,7 +24,8 @@ Automatic database backups for Laravel — schedule, retention rules, monthly sn
 - 🏢 **Multi-tenant ready** — a `BackupConnectionProvider` supplies dynamic connections (e.g. one database per tenant) at runtime
 - 🎯 **Automatic-backup scope** — exclude databases from scheduled runs, or restrict them to a single database; managed from the dashboard or from config
 - 🗄️ **Databases page** — live size, tables count, reachability and last successful backup per database, with search / sort / filters and per-row "Backup now"
-- 🎛️ **Run-target selector** — back up everything, or pick one database in the Run dialog (with a searchable dropdown when there are many)
+- 🎛️ **Run-target selector** — back up everything, or tick one or several databases in the Run dialog (with a searchable dropdown)
+- 🧾 **Without activity log data** — a checkbox in the Run dialog that keeps the `activity_log` table but leaves its rows out
 - 📣 **Notifications** — Mail / Slack / Telegram / Discord / Log, with per-event routing
 - 🚀 **Async by default** — Mail, Telegram, Discord deliver via the queue (`afterResponse`) so the dashboard never blocks
 
@@ -291,13 +292,23 @@ The dashboard at `/backup-station` shows:
   selected backups are bundled into one `backups-<timestamp>.zip`
   (respects `BACKUP_STATION_DOWNLOAD_PASSWORD` when set) or deleted together
   (when `allow_delete` is on)
+- **Groups** — backups created together by one run over several databases
+  share a `group_id`. Filter by group (or click the 📦 badge on a row) and
+  **Download all** gets the whole group as one ZIP, across all pages. Backups
+  made before this feature have no group
 - **Cleanup** applies the retention policy; tick "Delete all backups" in the
   dialog to wipe every backup instead (pinned/monthly included)
 - "Run Backup Now" with a target selector — all databases, *Will auto-backup*
-  (exactly the databases the next scheduled run covers), or a single
-  one (searchable dropdown, per-table structure/data picker) — and a
+  (exactly the databases the next scheduled run covers), or one or several
+  ticked databases (searchable dropdown; the per-table structure/data picker
+  shows when exactly one is chosen) — and a
   **Format** picker (ZIP, gzip or plain SQL; defaults to `archive`). With
   encryption on, the only format is the encrypted ZIP
+- **Without activity log data** in the same dialog keeps the activity log
+  table's structure and skips its rows, in every chosen database that has it.
+  The table is `activity_log_table` in the config, else Spatie's
+  `activitylog.table_name`, else `activity_log`. From code:
+  `BackupStation::runBackup(['mysql', 'tenant_a'], null, ['without_data' => ['activity_log']])`
 - Search, date range (plus Today / Yesterday and a 🕒 "last 30 min / 1h /
   3h / 6h / 12h" dropdown), status and database filters, per-page control
 - **Databases** page — one row per configured database with live size,

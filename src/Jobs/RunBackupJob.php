@@ -25,12 +25,12 @@ class RunBackupJob implements ShouldQueue
     public ?string $runId = null;
 
     /**
-     * @param string|null $targetConnection Database connection to back up (null = every connection in scope).
+     * @param string|string[]|null $targetConnection Database connection(s) to back up (null = every connection in scope).
      *                                      Not named `$connection`: that property belongs to Queueable
      *                                      (the queue connection) and redeclaring it is a fatal error.
      */
     public function __construct(
-        public ?string $targetConnection = null,
+        public string|array|null $targetConnection = null,
         public ?string $note = null,
         public array $overrides = [],
         public bool $scheduled = false,

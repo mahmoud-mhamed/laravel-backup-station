@@ -263,6 +263,18 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Activity Log Table
+    |--------------------------------------------------------------------------
+    |
+    | Table the Run dialog's "Without activity log data" option applies to:
+    | its structure is kept and its rows are left out. null = Spatie's
+    | `activitylog.table_name` when set, else `activity_log`.
+    |
+    */
+    'activity_log_table' => null,
+
+    /*
+    |--------------------------------------------------------------------------
     | Schedules (multiple)
     |--------------------------------------------------------------------------
     |

@@ -65,6 +65,7 @@ class BackupStationController extends Controller
         $from = trim((string) $request->query('from', '')); // Y-m-d
         $to = trim((string) $request->query('to', ''));     // Y-m-d
         $connection = trim((string) $request->query('connection', ''));
+        $group = trim((string) $request->query('group', ''));   // backups of one multi-database run
         $within = (int) $request->query('within', 0);       // minutes — "last N minutes" preset
         if (!in_array($within, self::WITHIN_OPTIONS, true)) {
             $within = 0;
@@ -78,11 +79,14 @@ class BackupStationController extends Controller
             $toTs = null;
         }
 
-        $filtered = array_filter($entries, function ($e) use ($status, $search, $pinned, $fromTs, $toTs, $connection) {
+        $filtered = array_filter($entries, function ($e) use ($status, $search, $pinned, $fromTs, $toTs, $connection, $group) {
             if ($status && $status !== 'all' && ($e['status'] ?? null) !== $status) {
                 return false;
             }
             if ($connection !== '' && ($e['connection'] ?? '') !== $connection) {
+                return false;
+            }
+            if ($group !== '' && ($e['group_id'] ?? '') !== $group) {
                 return false;
             }
             if ($search !== '') {
@@ -151,6 +155,8 @@ class BackupStationController extends Controller
             'from' => $from,
             'to' => $to,
             'connection' => $connection,
+            'group' => $group,
+            'groups' => $this->service->backupGroups($entries),
             'within' => $within,
             'dbSize' => $this->service->databaseSize($connection !== '' ? $connection : null),
             // Without a connection filter on a multi-database setup, the
@@ -180,21 +186,25 @@ class BackupStationController extends Controller
     {
         $note = $request->input('note');
 
-        // Optional backup target — empty means every connection in scope.
+        // Optional backup targets — none means every connection in scope.
         // Explicit targets may be any configured connection, even one
-        // excluded from full runs.
-        $connection = trim((string) $request->input('connection', ''));
-        $scheduledScope = $connection === self::TARGET_SCHEDULED;
+        // excluded from full runs. The dialog posts `connections[]`; a single
+        // `connection` is still accepted from other callers.
+        $targets = array_values(array_unique(array_filter(array_map(
+            fn ($c) => is_scalar($c) ? trim((string) $c) : '',
+            array_merge((array) $request->input('connections', []), [$request->input('connection')])
+        ))));
+        $scheduledScope = in_array(self::TARGET_SCHEDULED, $targets, true);
         if ($scheduledScope) {
             if (!$this->service->backupConnections()) {
                 return back()->with('flash_error', 'No database is in scope for automatic backups.');
             }
-            $connection = '';
+            $targets = [];
         }
-        if ($connection !== '' && !in_array($connection, $this->service->allBackupConnections(), true)) {
-            return back()->with('flash_error', "Unknown backup target [{$connection}].");
+        if ($unknown = array_diff($targets, $this->service->allBackupConnections())) {
+            return back()->with('flash_error', 'Unknown backup target [' . implode(', ', $unknown) . '].');
         }
-        $connection = $connection !== '' ? $connection : null;
+        $connection = count($targets) > 1 ? $targets : ($targets[0] ?? null);
 
         $clean = function ($v) {
             if (!is_array($v)) return null;
@@ -232,6 +242,10 @@ class BackupStationController extends Controller
                 $overrides['tables'] = $tables;
                 $overrides['mode'] = $mode;
             }
+        }
+
+        if ($request->boolean('without_activity_log')) {
+            $overrides['without_data'] = [$this->service->activityLogTable()];
         }
 
         // Archive format for this run; the dialog offers only the allowed ones.
@@ -360,6 +374,7 @@ class BackupStationController extends Controller
         }
     }
 
+    /** Bundles the ticked backups (`ids[]`), or every backup of one `group`. */
     public function downloadMultiple(Request $request)
     {
         $required = (string) config('backup-station.download_password', '');
@@ -367,18 +382,21 @@ class BackupStationController extends Controller
             return back()->with('flash_error', 'Invalid download password.');
         }
 
-        $ids = array_values(array_unique(array_filter((array) $request->input('ids', []), 'is_string')));
-        $entries = [];
-        foreach ($ids as $id) {
-            $entry = $this->service->findById($id);
-            if ($entry && ($entry['status'] ?? null) === 'success' && ($entry['type'] ?? null) !== 'restore') {
-                $entries[] = $entry;
-            }
-        }
+        $group = trim((string) $request->input('group', ''));
+        $ids = array_filter((array) $request->input('ids', []), 'is_string');
+        $entries = array_values(array_filter(
+            $this->service->loadMetadata(),
+            fn ($e) => ($e['status'] ?? null) === 'success'
+                && ($e['type'] ?? null) !== 'restore'
+                && ($group !== '' ? ($e['group_id'] ?? null) === $group : in_array($e['id'] ?? null, $ids, true))
+        ));
 
         if (empty($entries)) {
             return back()->with('flash_error', 'No downloadable backups selected.');
         }
+
+        // Dozens of databases can take longer to bundle than max_execution_time.
+        @set_time_limit(0);
 
         // See download(): stray output buffers would corrupt the archive.
         while (ob_get_level() > 0) {

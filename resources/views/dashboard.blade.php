@@ -207,13 +207,21 @@
                             @endforeach
                         </select>
                     @endif
+                    @if($groups)
+                        <select name="group" title="Backups created together by one run">
+                            <option value="">All groups</option>
+                            @foreach($groups as $bsGroup)
+                                <option value="{{ $bsGroup['id'] }}" @selected($group === $bsGroup['id'])>{{ \Carbon\Carbon::parse($bsGroup['created_at'])->format('Y-m-d H:i') }} · {{ $bsGroup['count'] }} databases{{ $bsGroup['note'] ? ' · ' . $bsGroup['note'] : '' }}</option>
+                            @endforeach
+                        </select>
+                    @endif
                     <select name="per_page">
                         @foreach(config('backup-station.viewer.per_page_options', [10,25,50,100]) as $opt)
                             <option value="{{ $opt }}" @selected($perPage == $opt)>{{ $opt }} / page</option>
                         @endforeach
                     </select>
                     <button class="btn" type="submit">Filter</button>
-                    @if($search || ($status && $status !== 'all') || ($pinned && $pinned !== 'all') || $from || $to || $within || $connection)
+                    @if($search || ($status && $status !== 'all') || ($pinned && $pinned !== 'all') || $from || $to || $within || $connection || $group)
                         <a class="btn" href="{{ route('backup-station.index') }}" title="Reset filters">✕ Reset</a>
                     @endif
                 </form>
@@ -234,6 +242,22 @@
                     </div>
                 </div>
             </div>
+
+            @if($bsGroup = $groups[$group] ?? null)
+                <form method="POST" action="{{ route('backup-station.download-multiple') }}" id="group-dl-form"
+                      style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--bg);font-size:13px">
+                    @csrf
+                    <input type="hidden" name="group" value="{{ $bsGroup['id'] }}">
+                    <input type="hidden" name="download_password" value="" id="group-dl-pw">
+                    <span>
+                        📦 <strong>{{ $bsGroup['count'] }} databases</strong> backed up together
+                        <span class="muted">· {{ \Carbon\Carbon::parse($bsGroup['created_at'])->format('Y-m-d H:i') }} · {{ $service->formatBytes($bsGroup['size']) }}{{ $bsGroup['failed'] ? ' · ✗ ' . $bsGroup['failed'] . ' failed' : '' }}</span>
+                    </span>
+                    @if($bsGroup['count'])
+                        <button type="submit" class="btn btn-sm btn-success" style="margin-left:auto" title="Every backup of this group in one ZIP, whatever the other filters show">↓ Download all ({{ $bsGroup['count'] }})</button>
+                    @endif
+                </form>
+            @endif
 
             <div class="bs-select-bar" id="bs-select-bar">
                 <label class="bs-select-all-label">
@@ -305,6 +329,9 @@
                             </div>
                             @if(!empty($b['note']))<div class="muted bk-note js-note" data-id="{{ $id }}" data-note="{{ $b['note'] }}" title="Click to edit note">{{ $b['note'] }}</div>@endif
                             @if(!empty($b['pinned']))<span class="badge badge-warning" style="margin-top:4px" title="Never deleted by the retention policy — only a manual delete removes it">🔒 Protected</span>@endif
+                            @if(($bsRowGroup = $groups[$b['group_id'] ?? ''] ?? null) && $group !== $bsRowGroup['id'])
+                                <a class="badge badge-info" style="margin-top:4px;text-decoration:none" href="{{ route('backup-station.index', ['group' => $bsRowGroup['id']]) }}" title="Show the backups created together with this one">📦 Group of {{ $bsRowGroup['count'] + $bsRowGroup['failed'] }}</a>
+                            @endif
                             @if(!empty($b['monthly_keep']))<span class="badge badge-info" style="margin-top:4px">Monthly</span>@endif
                             @if(!$isRestore && !empty($b['encrypted']))
                                 <span class="badge badge-warning" style="margin-top:4px" title="AES-256 password protected">🔒 Encrypted</span>
@@ -483,14 +510,18 @@
         @if(count($bsRunTargets) > 1)
             <div style="margin:10px 0 12px">
                 <label class="muted" style="font-size:12px">Backup target</label>
-                <select name="connection" id="run-connection" style="width:100%;margin-top:4px;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);color:var(--text);font-size:13px">
-                    <option value="">All databases ({{ count($bsRunTargets) }})</option>
+                <select name="connections[]" id="run-connection" multiple data-exclusive="{{ json_encode(['', \MahmoudMhamed\BackupStation\Http\Controllers\BackupStationController::TARGET_SCHEDULED]) }}" style="width:100%;margin-top:4px;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);color:var(--text);font-size:13px">
+                    <option value="" selected>All databases ({{ count($bsRunTargets) }})</option>
                     <option value="{{ \MahmoudMhamed\BackupStation\Http\Controllers\BackupStationController::TARGET_SCHEDULED }}">Will auto-backup ({{ count($scheduledTargets ?? []) }})</option>
                     @foreach($bsRunTargets as $bsName => $bsLabel)
                         <option value="{{ $bsName }}">{{ $bsLabel === $bsName ? $bsName : $bsLabel . ' — ' . $bsName }}</option>
                     @endforeach
                 </select>
                 <div class="muted" style="font-size:11px;margin-top:4px" id="run-target-hint">Full dump of every database listed above.</div>
+                <div class="muted" style="font-size:11px;margin-top:4px;display:none" id="run-selected-hint">
+                    Full dump of each selected database:
+                    <div id="run-selected-list" style="max-height:96px;overflow:auto;margin-top:4px;padding:6px 8px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)"></div>
+                </div>
                 <div class="muted" style="font-size:11px;margin-top:4px;display:none" id="run-scheduled-hint">
                     Full dump of only the databases the next automatic (scheduled) run will back up:
                     <div style="max-height:96px;overflow:auto;margin-top:4px;padding:6px 8px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
@@ -519,6 +550,17 @@
             </div>
             <div class="muted" style="font-size:11px;margin-top:6px">
                 <span id="run-struct-count">0</span> structure · <span id="run-data-count">0</span> data
+            </div>
+        </div>
+
+        {{-- Hidden by JS once the chosen database is known not to have the table. --}}
+        <div id="run-activity-log-option" style="margin-top:12px">
+            <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+                <input type="checkbox" name="without_activity_log" id="run-without-activity-log" value="1" style="width:15px;height:15px;margin:0;cursor:pointer">
+                Without activity log data
+            </label>
+            <div class="muted" style="font-size:11px;margin-top:4px">
+                Keeps the <code>{{ $service->activityLogTable() }}</code> table but not its rows<span id="run-activity-log-multi">, in every chosen database that has it</span>.
             </div>
         </div>
 
@@ -594,6 +636,8 @@
     .bs-within-opt:hover { background:var(--hover); }
     .bs-within-opt.active { background:var(--primary); color:#fff; }
     .bs-within-clear { color:var(--text-muted); border-top:1px solid var(--border-light); border-radius:0; margin-top:4px; padding-top:8px; }
+    .bs-combo-opt.bs-check { display:flex; align-items:center; gap:8px; }
+    .bs-combo-opt.bs-check input { width:14px; height:14px; margin:0; flex-shrink:0; pointer-events:none; }
     .bs-combo-empty { padding:10px; color:var(--text-muted); font-size:12px; text-align:center; }
 </style>
 
@@ -743,40 +787,62 @@
     /* ---------- Run Backup dialog with table picker ---------- */
     const runModal = document.getElementById('run-modal');
     let runTablesLoaded = false;
+    let runTablesRequest = 0;                            // ignores replies for an earlier choice
+    const runActivityLogTable = @json($service->activityLogTable());
+    const runWithoutLog = document.getElementById('run-without-activity-log');
 
     // Target selector — only rendered when more than one connection exists.
-    // Value '' means "all databases": the table picker is hidden (full dumps)
-    // and no table selection is submitted.
+    // Value '' means "all databases". The table picker shows only when exactly
+    // one database is chosen; several are always dumped in full, with no table
+    // selection submitted.
     const runConnSelect = document.getElementById('run-connection');
     const runTablesSection = document.getElementById('run-tables-section');
 
-    // "All databases" and "Will auto-backup" are both multi-database full dumps.
-    function runTargetIsScheduled() {
-        return !!runConnSelect && runConnSelect.value === '{{ \MahmoudMhamed\BackupStation\Http\Controllers\BackupStationController::TARGET_SCHEDULED }}';
+    const runScheduledTarget = '{{ \MahmoudMhamed\BackupStation\Http\Controllers\BackupStationController::TARGET_SCHEDULED }}';
+
+    function runTargets() {
+        return runConnSelect ? Array.from(runConnSelect.selectedOptions).map(o => o.value) : [];
     }
 
-    function runTargetIsAll() {
-        return !!runConnSelect && (runConnSelect.value === '' || runTargetIsScheduled());
+    function runTargetIsScheduled() {
+        return runTargets().includes(runScheduledTarget);
+    }
+
+    function runTargetIsMulti() {
+        if (!runConnSelect) return false;
+        const t = runTargets();
+        return t.length !== 1 || t[0] === '' || t[0] === runScheduledTarget;
     }
 
     function syncRunTargetUi() {
         if (!runConnSelect) {
+            syncActivityLogOption();
             if (!runTablesLoaded) loadRunTables();
             return;
         }
-        const all = runTargetIsAll();
-        runTablesSection.style.display = all ? 'none' : 'flex';
+        const multi = runTargetIsMulti();
+        const targets = runTargets();
+        runTablesSection.style.display = multi ? 'none' : 'flex';
         const hint = document.getElementById('run-target-hint');
-        if (hint) hint.style.display = all && !runTargetIsScheduled() ? '' : 'none';
+        if (hint) hint.style.display = targets.includes('') ? '' : 'none';
+        const selectedHint = document.getElementById('run-selected-hint');
+        if (selectedHint) {
+            selectedHint.style.display = targets.length > 1 ? '' : 'none';
+            document.getElementById('run-selected-list').innerHTML = Array.from(runConnSelect.selectedOptions)
+                .map(o => '<div>' + escapeHtml(o.text) + '</div>').join('');
+        }
         const scheduledHint = document.getElementById('run-scheduled-hint');
         if (scheduledHint) scheduledHint.style.display = runTargetIsScheduled() ? '' : 'none';
-        if (!all && !runTablesLoaded) loadRunTables(runConnSelect.value);
+        syncActivityLogOption();
+        if (!multi && !runTablesLoaded) loadRunTables(targets[0]);
     }
 
     if (runConnSelect) {
         runConnSelect.addEventListener('change', () => {
             runTablesLoaded = false;
             runTablesData = [];
+            runTablesRequest++; // a reply for the previous choice is now stale
+            document.getElementById('run-tables-list').innerHTML = '';
             syncRunTargetUi();
         });
     }
@@ -785,7 +851,10 @@
        Wraps a native <select> in a button + search panel. The select stays
        in the DOM (hidden) so form submission and change listeners keep
        working untouched. Only used for the connection selects, which are
-       rendered exclusively when more than one database is configured. */
+       rendered exclusively when more than one database is configured.
+       On a <select multiple> every option gets a checkbox and the panel stays
+       open; options listed in data-exclusive ("All databases"…) can't be
+       combined with others, and the first one comes back when nothing is left. */
     function enhanceSearchableSelect(sel) {
         if (!sel || sel.dataset.bsEnhanced) return;
         sel.dataset.bsEnhanced = '1';
@@ -804,15 +873,18 @@
 
         const panel = document.createElement('div');
         panel.className = 'bs-combo-panel';
-        panel.innerHTML = '<input type="text" class="bs-combo-search" placeholder="Search database…">'
+        panel.innerHTML = '<input type="text" class="bs-combo-search" placeholder="Search…">'
             + '<div class="bs-combo-list"></div>';
         wrap.appendChild(panel);
 
         const search = panel.querySelector('.bs-combo-search');
         const listEl = panel.querySelector('.bs-combo-list');
 
+        const exclusive = sel.multiple ? JSON.parse(sel.dataset.exclusive || '[]') : [];
+
         const syncBtn = () => {
-            btn.textContent = sel.options[sel.selectedIndex]?.text || '';
+            const chosen = Array.from(sel.selectedOptions);
+            btn.textContent = chosen.length > 1 ? chosen.length + ' databases selected' : (chosen[0]?.text || '');
         };
         syncBtn();
 
@@ -821,10 +893,16 @@
             let html = '';
             Array.from(sel.options).forEach(o => {
                 if (needle && !(o.text + ' ' + o.value).toLowerCase().includes(needle)) return;
+                if (sel.multiple) {
+                    html += '<div class="bs-combo-opt bs-check" data-value="' + escapeHtml(o.value) + '">'
+                        + '<input type="checkbox" tabindex="-1"' + (o.selected ? ' checked' : '') + '>'
+                        + '<span>' + escapeHtml(o.text) + '</span></div>';
+                    return;
+                }
                 html += '<div class="bs-combo-opt' + (o.value === sel.value ? ' active' : '') + '" data-value="'
                     + escapeHtml(o.value) + '">' + escapeHtml(o.text) + '</div>';
             });
-            listEl.innerHTML = html || '<div class="bs-combo-empty">No matching database</div>';
+            listEl.innerHTML = html || '<div class="bs-combo-empty">No matches</div>';
         }
 
         function openPanel() {
@@ -833,7 +911,16 @@
             renderList('');
             setTimeout(() => search.focus(), 0);
         }
-        function closePanel() { panel.classList.remove('open'); }
+        // Multi-select: "change" waits until the panel closes, because it
+        // resizes the dialog and the list would move under the pointer.
+        let changed = false;
+        function closePanel() {
+            panel.classList.remove('open');
+            if (changed) {
+                changed = false;
+                sel.dispatchEvent(new Event('change'));
+            }
+        }
 
         btn.addEventListener('click', () => {
             panel.classList.contains('open') ? closePanel() : openPanel();
@@ -844,6 +931,7 @@
                 e.preventDefault();
                 const first = listEl.querySelector('.bs-combo-opt');
                 if (first) pick(first.dataset.value);
+                if (sel.multiple) search.select();
             } else if (e.key === 'Escape') {
                 closePanel();
                 btn.focus();
@@ -854,7 +942,33 @@
             if (opt) pick(opt.dataset.value);
         });
 
+        function toggle(value) {
+            const options = Array.from(sel.options);
+            const option = options.find(o => o.value === value);
+            if (!option) return;
+
+            if (exclusive.includes(value)) {
+                options.forEach(o => { o.selected = o === option; });
+            } else {
+                option.selected = !option.selected;
+                options.forEach(o => { if (exclusive.includes(o.value)) o.selected = false; });
+                if (!sel.selectedOptions.length) {
+                    options.forEach(o => { o.selected = o.value === exclusive[0]; });
+                }
+            }
+            changed = true;
+            syncBtn();
+
+            const scroll = listEl.scrollTop;
+            renderList(search.value);
+            listEl.scrollTop = scroll;
+        }
+
         function pick(value) {
+            if (sel.multiple) {
+                toggle(value);
+                return;
+            }
             if (sel.value !== value) {
                 sel.value = value;
                 sel.dispatchEvent(new Event('change'));
@@ -863,8 +977,10 @@
             closePanel();
         }
 
+        // composedPath, not contains(): a ticked row is re-rendered, so by now
+        // it is no longer inside the wrapper.
         document.addEventListener('click', (e) => {
-            if (!wrap.contains(e.target)) closePanel();
+            if (!e.composedPath().includes(wrap)) closePanel();
         });
     }
 
@@ -878,6 +994,7 @@
     }
 
     enhanceSearchableSelect(document.querySelector('#filter-form select[name="connection"]'));
+    enhanceSearchableSelect(document.querySelector('#filter-form select[name="group"]'));
     enhanceSearchableSelect(runConnSelect);
 
     if (bsRunParam !== null) {
@@ -896,13 +1013,39 @@
     let runTablesData = [];                              // raw rows from API
     let runSort = { key: 'name', dir: 'asc' };           // active sort state
 
+    function runActivityLogRow() {
+        return Array.from(document.querySelectorAll('.run-table-row')).find(tr => tr.dataset.name === runActivityLogTable);
+    }
+
+    // With one database chosen, the option and that table's "data" checkbox in
+    // the picker are the same choice, so each follows the other.
+    function syncActivityLogOption() {
+        const loaded = !runTargetIsMulti() && runTablesLoaded;
+        const row = loaded ? runActivityLogRow() : null;
+        const missing = loaded && !row;
+        document.getElementById('run-activity-log-option').style.display = missing ? 'none' : '';
+        document.getElementById('run-activity-log-multi').style.display = runTargetIsMulti() ? '' : 'none';
+        runWithoutLog.disabled = missing;
+        if (row) runWithoutLog.checked = !row.querySelector('.run-cb-data').checked;
+    }
+
+    runWithoutLog.addEventListener('change', () => {
+        const row = runTargetIsMulti() ? null : runActivityLogRow();
+        if (!row) return;
+        const data = row.querySelector('.run-cb-data');
+        data.checked = !runWithoutLog.checked;
+        data.dispatchEvent(new Event('change'));
+    });
+
     function loadRunTables(conn) {
+        const request = ++runTablesRequest;
         const list = document.getElementById('run-tables-list');
         list.innerHTML = '<div class="muted" style="text-align:center;padding:30px">Loading tables…</div>';
         const url = '{{ route('backup-station.tables') }}' + (conn ? ('?connection=' + encodeURIComponent(conn)) : '');
         fetch(url, { credentials: 'same-origin' })
             .then(r => r.json())
             .then(data => {
+                if (request !== runTablesRequest) return;
                 if (data.error) {
                     list.innerHTML = '<div style="color:var(--danger-text);padding:10px">' + escapeHtml(data.error) + '</div>';
                     return;
@@ -916,10 +1059,11 @@
                     list.innerHTML = '<div class="muted" style="text-align:center;padding:20px">No tables found.</div>';
                     return;
                 }
-                renderRunTables();
                 runTablesLoaded = true;
+                renderRunTables();
             })
             .catch(err => {
+                if (request !== runTablesRequest) return;
                 list.innerHTML = '<div style="color:var(--danger-text);padding:10px">Failed to load tables: ' + escapeHtml(err.message) + '</div>';
             });
     }
@@ -947,7 +1091,7 @@
         for (const t of rows) {
             const safe = escapeHtml(t.name);
             const sChecked = (prev[t.name]?.s ?? true) ? 'checked' : '';
-            const dChecked = (prev[t.name]?.d ?? true) ? 'checked' : '';
+            const dChecked = (prev[t.name]?.d ?? !(runWithoutLog.checked && t.name === runActivityLogTable)) ? 'checked' : '';
             const rChecked = (sChecked || dChecked) ? 'checked' : '';
             html += '<tr class="run-table-row" data-name="' + safe + '">'
                 + '<td class="col-cb"><input type="checkbox" class="run-row-toggle" ' + rChecked + '></td>'
@@ -972,9 +1116,9 @@
     // Avoids PHP's max_input_vars (default 1000) silently dropping tables
     // when the database has many tables (e.g. 500+ → 1000+ inputs).
     function serializeRunSelection() {
-        // "All databases" target (or tables not loaded yet) ⇒ submit no table
+        // Several databases (or tables not loaded yet) ⇒ submit no table
         // selection so every database gets a plain full dump.
-        if (runTargetIsAll() || !runTablesLoaded) {
+        if (runTargetIsMulti() || !runTablesLoaded) {
             document.getElementById('run-structure-json').value = '';
             document.getElementById('run-data-json').value = '';
             return true;
@@ -1104,6 +1248,7 @@
             document.querySelectorAll('.run-cb-structure:checked').length;
         document.getElementById('run-data-count').textContent =
             document.querySelectorAll('.run-cb-data:checked').length;
+        syncActivityLogOption();
     }
 
     document.getElementById('run-table-search').addEventListener('input', applyRunFilter);
@@ -1118,6 +1263,14 @@
         const cancelBtn = document.getElementById('bs-select-cancel');
         const rowCbs = Array.from(document.querySelectorAll('.bs-row-cb'));
         const needsPw = {{ config('backup-station.download_password') ? 'true' : 'false' }};
+
+        // Above the guard: the group bar has nothing to do with select mode.
+        document.getElementById('group-dl-form')?.addEventListener('submit', (e) => {
+            if (!needsPw) return;
+            const pw = window.prompt('Enter the download password:');
+            if (!pw) { e.preventDefault(); return; }
+            document.getElementById('group-dl-pw').value = pw;
+        });
 
         if (!toggleBtn) return;
 

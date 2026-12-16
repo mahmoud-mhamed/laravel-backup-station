@@ -87,7 +87,7 @@ Edit `config/backup-station.php`:
 ],
 
 'retention' => [
-    'max_backups' => 30,         // hard cap (0 = unlimited)
+    'max_backups' => 30,         // per database (0 = unlimited)
     'keep_for_days' => 14,       // delete older than (0 = forever)
     'monthly_keep' => [
         'enabled' => true,
@@ -96,6 +96,16 @@ Edit `config/backup-station.php`:
     ],
 ],
 ```
+
+Every retention rule counts **per database**: `max_backups` keeps that many recent backups of each database (monthly and protected ones are not counted), and the monthly snapshot is the first successful backup of each database on the chosen day. A run over many databases never pushes another database's backups out.
+
+### One backup at a time
+
+Only one backup runs at a time (per storage). A second one started from the dashboard or `backup-station:run` is refused with *Another backup is already running*; scheduled runs and queued jobs wait for the running one instead (up to `timeout`), shown as "Waiting for another backup to finish…". The lock is a file lock in `storage/app`, so a process that dies frees it at once, and the dashboard marks its run as stopped responding right away instead of after `progress.stale_after`. Runs on other servers are seen through the shared run records.
+
+### Queue worker
+
+With `BACKUP_STATION_QUEUE=true` dashboard backups run on a queue worker, which a deploy does not cut short (`queue:restart` waits for the job, while a php-fpm reload kills a backup running after the response). The job allows `BACKUP_STATION_QUEUE_TIMEOUT` seconds (default 7200) for the whole run; set the queue connection's `retry_after` above it, or run the worker for that queue on a connection of its own.
 
 The package auto-registers its scheduler — just make sure Laravel's `schedule:run` is wired up (Laravel 11+ does this for you).
 
@@ -117,10 +127,13 @@ Every backup run (the dashboard button, the scheduler, `backup-station:run` or `
 
 - the database being backed up, and on a multi-database run its position (`Database 14 of 40`), an overall bar and the count of done, failed and skipped databases;
 - the stage: dumping (current table, table count, bytes written against an estimate from the database size, shown with `~` because a dump is rarely the same size as the tables), compressing or encrypting (with a percentage where libzip reports one), and saving to the disk;
+- about how long is left, from how long each database's last backup took and the pace of the current run;
 - why it failed, per database: the dump error, a full quota, or a PHP fatal error such as running out of memory;
 - a run that stops updating for `progress.stale_after` seconds as "stopped responding", and a queued run that no worker picks up.
 
 Progress is saved as `runs/<id>.json` on the backup disk, so it works when the backup runs after the response, on a queue worker on another server, or from the scheduler. Successful runs stay on the dashboard for 10 minutes, failed ones for 24 hours or until dismissed. Set `BACKUP_STATION_PROGRESS=false` to turn it off. See the `progress` config section for the timings.
+
+**■ Stop** on a waiting or running backup ends it within a few seconds (a compress or upload step in progress finishes first). Databases already backed up are kept, the one in progress is dropped without a failed entry or a notification, and the rest are skipped. If the process had already died, the run is closed after about a minute. From code: `BackupStation::stopRun($runId)`.
 
 When a backup has no note and keeps some tables' structure without their data, the note says so, e.g. `without activity log data`.
 

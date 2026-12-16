@@ -147,7 +147,7 @@
                     </div>
                 </div>
                 <table class="cfg-table">
-                    <tr><td>Max backups</td><td><code>{{ $retention['max_backups'] ?: 'unlimited' }}</code></td></tr>
+                    <tr><td>Max backups per database</td><td><code>{{ $retention['max_backups'] ?: 'unlimited' }}</code></td></tr>
                     <tr><td>Keep for days</td><td><code>{{ $retention['keep_for_days'] ? $retention['keep_for_days'] . ' days' : 'forever' }}</code></td></tr>
                     <tr><td>Monthly keep</td><td>{!! $bool($monthly['enabled'] ?? false) !!}</td></tr>
                     @php
@@ -158,7 +158,7 @@
                         sort($monthlyDays);
                     @endphp
                     <tr><td>Monthly day(s)</td><td><code>{{ $monthlyDays ? 'day ' . implode(', ', $monthlyDays) : '—' }}</code> of each month</td></tr>
-                    <tr><td>Monthly snapshots kept</td><td><code>{{ $monthly['keep_months'] ?? 0 }} months</code></td></tr>
+                    <tr><td>Monthly snapshots kept per database</td><td><code>{{ $monthly['keep_months'] ?? 0 }} months</code></td></tr>
                     <tr>
                         <td>Metadata size cap</td>
                         <td>

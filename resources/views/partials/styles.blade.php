@@ -142,14 +142,14 @@
     /* Backup run progress */
     .bs-runs { display: flex; flex-direction: column; gap: 10px; margin: 10px 0 14px; }
     .bs-run { background: var(--bg-card); border: 1px solid var(--border); border-left: 3px solid var(--info-text); border-radius: var(--radius); padding: 12px 14px; box-shadow: var(--shadow-sm); min-width: 0; }
-    .bs-run.is-queued, .bs-run.is-partial { border-left-color: var(--warning-text); }
+    .bs-run.is-queued, .bs-run.is-partial, .bs-run.is-stopped { border-left-color: var(--warning-text); }
     .bs-run.is-success { border-left-color: var(--success-text); }
     .bs-run.is-failed, .bs-run.is-stale { border-left-color: var(--danger-text); }
     .bs-run-head { display: flex; align-items: baseline; gap: 4px 10px; flex-wrap: wrap; }
     .bs-run-title { font-weight: 600; }
     .bs-run.is-success .bs-run-title { color: var(--success-text); }
     .bs-run.is-failed .bs-run-title, .bs-run.is-stale .bs-run-title { color: var(--danger-text); }
-    .bs-run.is-partial .bs-run-title, .bs-run.is-queued .bs-run-title { color: var(--warning-text); }
+    .bs-run.is-partial .bs-run-title, .bs-run.is-queued .bs-run-title, .bs-run.is-stopped .bs-run-title { color: var(--warning-text); }
     .bs-run-meta { font-size: 12px; color: var(--text-muted); }
     .bs-run-dismiss { margin-left: auto; background: none; border: 0; color: var(--text-light); cursor: pointer; font-size: 18px; line-height: 1; padding: 0 6px; border-radius: 4px; }
     .bs-run-dismiss:hover { color: var(--text); background: var(--hover); }

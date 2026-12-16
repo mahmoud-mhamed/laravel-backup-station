@@ -257,6 +257,10 @@ class BackupStationController extends Controller
             $overrides['archive'] = $archive;
         }
 
+        if ($this->service->isBackupActive()) {
+            return back()->with('flash_error', 'Another backup is already running. Wait for it to finish or stop it first.');
+        }
+
         // Recorded before the backup starts, so the dashboard shows it at
         // once — as waiting for a worker when the queue is used.
         $runId = $this->service->createRun('dashboard', $note ?: null);
@@ -292,6 +296,16 @@ class BackupStationController extends Controller
             'runs' => $this->service->dashboardRuns(),
             'now' => now()->utc()->toIso8601String(),
         ]);
+    }
+
+    /** Stop a waiting or running backup. */
+    public function stopRun(Request $request)
+    {
+        $stopped = $this->service->stopRun((string) $request->input('id', ''));
+
+        return $request->expectsJson()
+            ? response()->json(['ok' => $stopped])
+            : back()->with(...($stopped ? ['flash', 'Stopping the backup…'] : ['flash_error', 'That backup is not running.']));
     }
 
     /** Hide a finished run from the progress panel. */

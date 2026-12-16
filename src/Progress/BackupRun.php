@@ -3,6 +3,7 @@
 namespace MahmoudMhamed\BackupStation\Progress;
 
 use MahmoudMhamed\BackupStation\BackupStationService;
+use MahmoudMhamed\BackupStation\Exceptions\BackupStoppedException;
 use Throwable;
 
 /**
@@ -21,6 +22,8 @@ class BackupRun
     public const ID_PATTERN = '/^\d{8}-\d{6}-[a-z0-9]{8}$/';
 
     protected float $lastSave = 0.0;
+
+    protected float $lastStopCheck = 0.0;
 
     public function __construct(protected BackupStationService $service, public array $data)
     {
@@ -127,7 +130,7 @@ class BackupRun
         foreach (self::ids($service) as $id) {
             if (strcmp($id, $cutoff) < 0) {
                 try {
-                    $service->disk()->delete(self::path($service, $id));
+                    $service->disk()->delete([self::path($service, $id), self::stopPath($service, $id)]);
                 } catch (Throwable) {
                     // Leave it for the next prune.
                 }
@@ -138,6 +141,63 @@ class BackupRun
     protected static function path(BackupStationService $service, string $id): string
     {
         return $service->pathFor('runs/' . $id . '.json');
+    }
+
+    /**
+     * A file of its own: the backing-up process keeps rewriting the run
+     * record from memory, so a flag saved inside it would be lost.
+     */
+    protected static function stopPath(BackupStationService $service, string $id): string
+    {
+        return $service->pathFor('runs/' . $id . '.stop');
+    }
+
+    /** Ask the process doing this run to stop; it notices within seconds. */
+    public function requestStop(): void
+    {
+        $this->service->disk()->put(self::stopPath($this->service, $this->id()), (string) time());
+    }
+
+    /** Unix time the stop was asked for, or null. */
+    public function stopRequestedAt(): ?int
+    {
+        try {
+            $path = self::stopPath($this->service, $this->id());
+
+            return $this->service->disk()->exists($path)
+                ? (int) $this->service->disk()->get($path)
+                : null;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    public function clearStopRequest(): void
+    {
+        try {
+            $this->service->disk()->delete(self::stopPath($this->service, $this->id()));
+        } catch (Throwable) {
+            // Pruned with the run record later.
+        }
+    }
+
+    /**
+     * @param bool $force false = look only when the progress interval has
+     *                    passed since the last look.
+     *
+     * @throws BackupStoppedException
+     */
+    public function throwIfStopped(bool $force = true): void
+    {
+        $now = microtime(true);
+        if (!$force && ($now - $this->lastStopCheck) < max(1, (int) config('backup-station.progress.interval', 2))) {
+            return;
+        }
+        $this->lastStopCheck = $now;
+
+        if ($this->stopRequestedAt() !== null) {
+            throw new BackupStoppedException('Backup stopped.');
+        }
     }
 
     public function id(): string
@@ -178,17 +238,20 @@ class BackupRun
     /**
      * @param string[] $connections
      * @param array<string,string> $labels
+     * @param array<string,int> $expected How long each connection's last backup took, in ms.
      */
-    public function begin(array $connections, array $labels): void
+    public function begin(array $connections, array $labels, array $expected = []): void
     {
         $this->data['status'] = 'running';
         $this->data['stage'] = 'backing_up';
+        $this->data['host'] = gethostname();
         $this->data['started_at'] = now()->utc()->toIso8601String();
         $this->data['total'] = count($connections);
         $this->data['connections'] = array_map(fn ($c) => [
             'name' => $c,
             'label' => $labels[$c] ?? $c,
             'status' => 'pending',
+            'expected_ms' => $expected[$c] ?? null,
         ], array_values($connections));
         $this->save();
     }
@@ -285,15 +348,19 @@ class BackupRun
     /**
      * End the run. Connections never reached (e.g. after a quota refusal on
      * a multi-connection run) become "skipped". $error is a failure outside
-     * any single connection, or the one that stopped the run.
+     * any single connection, or the one that stopped the run. $stopped is a
+     * stop asked for by a person: the current connection did not fail.
      */
-    public function finish(?string $error = null): void
+    public function finish(?string $error = null, bool $stopped = false): void
     {
         $success = $failed = 0;
         foreach ($this->data['connections'] as $i => $c) {
             $status = $c['status'] ?? 'pending';
             if ($status === 'pending') {
                 $this->data['connections'][$i]['status'] = 'skipped';
+            } elseif ($status === 'running' && $stopped) {
+                $this->data['connections'][$i]['status'] = 'stopped';
+                $this->data['connections'][$i]['finished_at'] = now()->utc()->toIso8601String();
             } elseif ($status === 'running') {
                 $this->data['connections'][$i]['status'] = 'failed';
                 $this->data['connections'][$i]['error'] = $error ?? 'Stopped before it finished.';
@@ -306,13 +373,16 @@ class BackupRun
             }
         }
 
-        if ($error !== null && $failed === 0) {
+        if ($error !== null && ($failed === 0 || $stopped)) {
             $this->data['error'] = $error;
         }
 
         $this->data['status'] = ($failed === 0 && $error === null)
             ? 'success'
             : ($success > 0 ? 'partial' : 'failed');
+        if ($stopped) {
+            $this->data['status'] = 'stopped';
+        }
         $this->data['stage'] = 'done';
         $this->data['current'] = null;
         $this->data['finished_at'] = now()->utc()->toIso8601String();

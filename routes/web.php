@@ -36,6 +36,7 @@ Route::group([
     // Write actions — throttled
     Route::middleware($actionThrottle)->group(function () {
         Route::post('/run', [BackupStationController::class, 'run'])->name('backup-station.run');
+        Route::post('/runs/stop', [BackupStationController::class, 'stopRun'])->name('backup-station.runs.stop');
         Route::post('/runs/dismiss', [BackupStationController::class, 'dismissRun'])->name('backup-station.runs.dismiss');
         Route::post('/import', [BackupStationController::class, 'import'])->name('backup-station.import');
         Route::post('/delete', [BackupStationController::class, 'delete'])->name('backup-station.delete');

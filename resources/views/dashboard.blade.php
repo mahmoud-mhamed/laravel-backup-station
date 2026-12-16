@@ -56,6 +56,7 @@
             <div id="bs-runs" class="bs-runs" aria-live="polite"
                  data-url="{{ route('backup-station.runs') }}"
                  data-dismiss-url="{{ route('backup-station.runs.dismiss') }}"
+                 data-stop-url="{{ route('backup-station.runs.stop') }}"
                  data-csrf="{{ csrf_token() }}"></div>
             <script type="application/json" id="bs-runs-data">@json(['runs' => $runs ?? [], 'now' => now()->utc()->toIso8601String()])</script>
         @endif
@@ -207,14 +208,6 @@
                             @endforeach
                         </select>
                     @endif
-                    @if($groups)
-                        <select name="group" title="Backups created together by one run">
-                            <option value="">All groups</option>
-                            @foreach($groups as $bsGroup)
-                                <option value="{{ $bsGroup['id'] }}" @selected($group === $bsGroup['id'])>{{ \Carbon\Carbon::parse($bsGroup['created_at'])->format('Y-m-d H:i') }} · {{ $bsGroup['count'] }} databases{{ $bsGroup['note'] ? ' · ' . $bsGroup['note'] : '' }}</option>
-                            @endforeach
-                        </select>
-                    @endif
                     <select name="per_page">
                         @foreach(config('backup-station.viewer.per_page_options', [10,25,50,100]) as $opt)
                             <option value="{{ $opt }}" @selected($perPage == $opt)>{{ $opt }} / page</option>
@@ -234,30 +227,34 @@
                         <button type="button" class="filter-pill {{ $curStatus === 'success' ? 'active' : '' }}" data-field="f-status" data-value="success">Success</button>
                         <button type="button" class="filter-pill {{ $curStatus === 'failed' ? 'active' : '' }}"  data-field="f-status" data-value="failed">Failed</button>
                     </div>
+                    <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-left:auto;">
+                    @if($groups)
+                        {{-- Part of the filter form (form=), but shown on this row. --}}
+                        <select name="group" form="filter-form" id="f-group" title="Backups created together by one run">
+                            <option value="">All groups</option>
+                            @foreach($groups as $bsGroup)
+                                <option value="{{ $bsGroup['id'] }}" @selected($group === $bsGroup['id'])>{{ \Carbon\Carbon::parse($bsGroup['created_at'])->format('Y-m-d H:i') }} · {{ $bsGroup['count'] }} databases{{ $bsGroup['note'] ? ' · ' . $bsGroup['note'] : '' }}</option>
+                            @endforeach
+                        </select>
+                        @if(($bsGroup = $groups[$group] ?? null) && $bsGroup['count'])
+                            <form method="POST" action="{{ route('backup-station.download-multiple') }}" id="group-dl-form" style="display:inline">
+                                @csrf
+                                <input type="hidden" name="group" value="{{ $bsGroup['id'] }}">
+                                <input type="hidden" name="download_password" value="" id="group-dl-pw">
+                                <button type="submit" class="btn btn-success"
+                                        title="Every backup of this group in one ZIP, whatever the other filters show{{ $bsGroup['failed'] ? ' (' . $bsGroup['failed'] . ' failed, not included)' : '' }}">↓ Download group ({{ $bsGroup['count'] }} · {{ $service->formatBytes($bsGroup['size']) }})</button>
+                            </form>
+                        @endif
+                    @endif
                     <div class="filter-group">
                         <span class="filter-label">Mark</span>
                         <button type="button" class="filter-pill {{ $curPinned === 'all' ? 'active' : '' }}"      data-field="f-pinned" data-value="all">All</button>
                         <button type="button" class="filter-pill {{ $curPinned === 'pinned' ? 'active' : '' }}"   data-field="f-pinned" data-value="pinned">🔒 Protected</button>
                         <button type="button" class="filter-pill {{ $curPinned === 'unpinned' ? 'active' : '' }}" data-field="f-pinned" data-value="unpinned">Not protected</button>
                     </div>
+                    </div>
                 </div>
             </div>
-
-            @if($bsGroup = $groups[$group] ?? null)
-                <form method="POST" action="{{ route('backup-station.download-multiple') }}" id="group-dl-form"
-                      style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--bg);font-size:13px">
-                    @csrf
-                    <input type="hidden" name="group" value="{{ $bsGroup['id'] }}">
-                    <input type="hidden" name="download_password" value="" id="group-dl-pw">
-                    <span>
-                        📦 <strong>{{ $bsGroup['count'] }} databases</strong> backed up together
-                        <span class="muted">· {{ \Carbon\Carbon::parse($bsGroup['created_at'])->format('Y-m-d H:i') }} · {{ $service->formatBytes($bsGroup['size']) }}{{ $bsGroup['failed'] ? ' · ✗ ' . $bsGroup['failed'] . ' failed' : '' }}</span>
-                    </span>
-                    @if($bsGroup['count'])
-                        <button type="submit" class="btn btn-sm btn-success" style="margin-left:auto" title="Every backup of this group in one ZIP, whatever the other filters show">↓ Download all ({{ $bsGroup['count'] }})</button>
-                    @endif
-                </form>
-            @endif
 
             <div class="bs-select-bar" id="bs-select-bar">
                 <label class="bs-select-all-label">
@@ -617,6 +614,7 @@
 
     /* Searchable database dropdown (filter bar + run dialog) */
     .bs-combo { position:relative; display:inline-block; min-width:190px; }
+    .bs-combo:has(#f-group) { width:340px; max-width:100%; }
     #run-modal .bs-combo { display:block; width:100%; margin-top:4px; }
     .bs-combo-btn { width:100%; text-align:left; padding:7px 28px 7px 10px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--bg); color:var(--text); font-size:13px; cursor:pointer; position:relative; font-family:inherit; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .bs-combo-btn:focus { border-color:var(--primary); box-shadow:0 0 0 3px var(--primary-glow); outline:none; }
@@ -994,7 +992,12 @@
     }
 
     enhanceSearchableSelect(document.querySelector('#filter-form select[name="connection"]'));
-    enhanceSearchableSelect(document.querySelector('#filter-form select[name="group"]'));
+    // Every filter dropdown (database, group, page size) applies at once.
+    // The group select sits outside the form, tied to it with form=.
+    document.querySelectorAll('#filter-form select, select[form="filter-form"]').forEach(sel => {
+        sel.addEventListener('change', () => document.getElementById('filter-form').submit());
+    });
+    enhanceSearchableSelect(document.getElementById('f-group'));
     enhanceSearchableSelect(runConnSelect);
 
     if (bsRunParam !== null) {
@@ -1511,7 +1514,7 @@
         const ACTIVE = ['queued', 'running'];
         const TITLES = {
             queued: '⏳ Waiting to start', running: '⏳ Backup running', success: '✓ Backup finished',
-            partial: '⚠ Backup finished with errors', failed: '✗ Backup failed', stale: '✗ Backup stopped responding',
+            partial: '⚠ Backup finished with errors', failed: '✗ Backup failed', stale: '✗ Backup stopped responding', stopped: '■ Backup stopped',
         };
         const TRIGGERS = { dashboard: 'From the dashboard', scheduled: 'Scheduled run', command: 'Artisan command', api: 'From code' };
         const openDetails = new Set();
@@ -1540,6 +1543,12 @@
             const m = Math.floor(s / 60);
             if (m < 60) return m + 'm ' + (s % 60) + 's';
             return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+        }
+        // An estimate, so no more precise than minutes.
+        function fmtRemaining(s) {
+            if (s < 60) return 'less than a minute left';
+            const m = Math.round(s / 60);
+            return '~' + (m < 60 ? m + ' min' : Math.floor(m / 60) + 'h ' + (m % 60) + 'm') + ' left';
         }
         function fmtTime(iso) {
             const d = new Date(iso);
@@ -1609,7 +1618,7 @@
             const active = isActive(r);
 
             const head = el('div', 'bs-run-head');
-            head.appendChild(el('span', 'bs-run-title', TITLES[r.status] || r.status));
+            head.appendChild(el('span', 'bs-run-title', active && r.stopping ? '⏳ Stopping the backup…' : (TITLES[r.status] || r.status)));
             const meta = [TRIGGERS[r.trigger] || r.trigger];
             if (r.started_at) meta.push('started ' + fmtTime(r.started_at));
             if (active) {
@@ -1618,9 +1627,17 @@
             } else if (r.started_at && r.finished_at) {
                 meta.push('took ' + fmtDuration((Date.parse(r.finished_at) - Date.parse(r.started_at)) / 1000));
             }
+            if (active && !r.stopping && r.remaining_seconds) meta.push(fmtRemaining(r.remaining_seconds));
             if (r.note) meta.push('“' + r.note + '”');
             head.appendChild(el('span', 'bs-run-meta', meta.join(' · ')));
-            if (!active) {
+            if (active) {
+                const stopBtn = el('button', 'btn btn-sm btn-danger', r.stopping ? 'Stopping…' : '■ Stop');
+                stopBtn.type = 'button';
+                stopBtn.style.marginLeft = 'auto';
+                stopBtn.disabled = !!r.stopping;
+                stopBtn.addEventListener('click', () => confirmStop(r));
+                head.appendChild(stopBtn);
+            } else {
                 const x = el('button', 'bs-run-dismiss', '×');
                 x.type = 'button';
                 x.title = 'Hide';
@@ -1652,14 +1669,20 @@
                 card.appendChild(line);
                 if (active) card.appendChild(bar(stageFraction(c)));
             } else if (r.status === 'queued') {
-                card.appendChild(el('div', 'bs-run-line bs-run-sub', 'Waiting for the backup to start…'));
+                card.appendChild(el('div', 'bs-run-line bs-run-sub', r.stage === 'waiting'
+                    ? 'Waiting for another backup to finish…' : 'Waiting for the backup to start…'));
                 card.appendChild(bar(null));
             } else if (active && r.stage === 'retention') {
                 card.appendChild(el('div', 'bs-run-line bs-run-sub', 'Applying the retention policy…'));
                 card.appendChild(bar(null));
             }
 
-            if (r.error) card.appendChild(errorBox(r.status === 'stale' ? 'Reason' : 'Error', r.error));
+            if (r.status === 'stopped') {
+                card.appendChild(el('div', 'bs-run-line bs-run-sub', n.success
+                    ? 'The ' + n.success + ' database(s) backed up before it stopped are kept.'
+                    : 'Stopped before any backup was saved.'));
+            }
+            if (r.error) card.appendChild(errorBox(r.status === 'stale' || r.status === 'stopped' ? 'Reason' : 'Error', r.error));
             (r.failed_connections || []).forEach(f => card.appendChild(errorBox(total > 1 ? (f.label || f.name) : 'Error', f.error || 'Failed')));
             if ((n.failed || 0) > (r.failed_connections || []).length) {
                 card.appendChild(el('div', 'bs-run-line bs-run-sub', 'and ' + (n.failed - r.failed_connections.length) + ' more failures in the list below'));
@@ -1707,6 +1730,7 @@
         }
 
         function poll() {
+            clearTimeout(timer);
             const wasActive = anyActive();
             fetch(box.dataset.url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
                 .then(res => res.ok ? res.json() : Promise.reject(res))
@@ -1720,16 +1744,34 @@
                 .finally(schedule);
         }
 
-        function dismiss(id) {
-            state.runs = state.runs.filter(r => r.id !== id);
-            render();
+        function post(url, id) {
             const body = new FormData();
             body.append('id', id);
             body.append('_token', box.dataset.csrf);
-            fetch(box.dataset.dismissUrl, {
+            return fetch(url, {
                 method: 'POST', body, credentials: 'same-origin',
                 headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-            }).catch(() => {});
+            });
+        }
+
+        function dismiss(id) {
+            state.runs = state.runs.filter(r => r.id !== id);
+            render();
+            post(box.dataset.dismissUrl, id).catch(() => {});
+        }
+
+        function confirmStop(r) {
+            confirmDialog({
+                title: 'Stop this backup?',
+                message: (r.total || 0) > 1
+                    ? 'Databases already backed up are kept. The one in progress is dropped and the rest are skipped.'
+                    : 'The backup in progress is dropped and nothing is saved.',
+                confirm: 'Stop backup',
+                danger: true,
+                onConfirm: () => post(box.dataset.stopUrl, r.id)
+                    .then(res => { if (!res.ok) throw new Error('HTTP ' + res.status); poll(); })
+                    .catch(err => showError('Could not stop the backup: ' + err.message)),
+            });
         }
 
         setClock(state.now);

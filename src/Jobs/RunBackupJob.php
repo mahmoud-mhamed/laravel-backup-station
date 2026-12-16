@@ -6,7 +6,10 @@ use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Queue\Jobs\SyncJob;
+use Illuminate\Queue\MaxAttemptsExceededException;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Queue\TimeoutExceededException;
 use MahmoudMhamed\BackupStation\BackupStationService;
 use MahmoudMhamed\BackupStation\Progress\BackupRun;
 use Throwable;
@@ -16,6 +19,14 @@ class RunBackupJob implements ShouldQueue
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
     public int $tries = 1;
+
+    /**
+     * Seconds the worker lets the whole run take. Laravel only reads this as
+     * a property; it replaces the worker's own --timeout.
+     */
+    public int $timeout = self::DEFAULT_TIMEOUT;
+
+    protected const DEFAULT_TIMEOUT = 7200;
 
     /**
      * Progress run created by the dashboard. A plain property with a
@@ -37,6 +48,9 @@ class RunBackupJob implements ShouldQueue
         ?string $runId = null,
     ) {
         $this->runId = $runId;
+        // `backup-station.timeout` limits one dump; a run may hold dozens.
+        $this->timeout = (int) (config('backup-station.queue.timeout')
+            ?: max(self::DEFAULT_TIMEOUT, (int) config('backup-station.timeout', 1800)));
 
         // Per-job queue/connection routing from config — falls back to the
         // application's default queue connection / queue when not set.
@@ -48,11 +62,6 @@ class RunBackupJob implements ShouldQueue
         $this->onQueue($queue);
     }
 
-    public function timeout(): int
-    {
-        return (int) config('backup-station.timeout', 1800);
-    }
-
     public function handle(BackupStationService $service): void
     {
         // When run after the HTTP response (no queue worker), keep going even
@@ -60,7 +69,11 @@ class RunBackupJob implements ShouldQueue
         ignore_user_abort(true);
         @set_time_limit(0);
 
-        $service->runBackup($this->targetConnection, $this->note, $this->overrides, $this->scheduled, $this->runId);
+        // On a worker, wait for a backup already running. After the response
+        // (the sync queue) that would keep a web process busy for nothing.
+        $wait = $this->job !== null && !$this->job instanceof SyncJob;
+
+        $service->runBackup($this->targetConnection, $this->note, $this->overrides, $this->scheduled, $this->runId, $wait);
     }
 
     /**
@@ -70,6 +83,14 @@ class RunBackupJob implements ShouldQueue
     public function failed(?Throwable $e = null): void
     {
         if (!$this->runId) {
+            return;
+        }
+
+        // The queue's `retry_after` is shorter than the backup, so a second
+        // worker picked up the job while the first is still on it. Not a
+        // failure: leave the run to the worker that has it.
+        if ($e instanceof MaxAttemptsExceededException && !$e instanceof TimeoutExceededException
+            && app(BackupStationService::class)->isBackupActive()) {
             return;
         }
 

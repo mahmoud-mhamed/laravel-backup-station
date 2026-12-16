@@ -9,6 +9,8 @@ use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use MahmoudMhamed\BackupStation\Contracts\BackupConnectionProvider;
 use MahmoudMhamed\BackupStation\Contracts\FiltersScheduledConnections;
+use MahmoudMhamed\BackupStation\Exceptions\BackupAlreadyRunningException;
+use MahmoudMhamed\BackupStation\Exceptions\BackupStoppedException;
 use MahmoudMhamed\BackupStation\Exceptions\QuotaExceededException;
 use MahmoudMhamed\BackupStation\Notifications\BackupNotifier;
 use MahmoudMhamed\BackupStation\Progress\BackupRun;
@@ -418,7 +420,7 @@ class BackupStationService
     /**
      * A quota that holds every backup the retention policy keeps, from the
      * latest backup size of each database and the schedules: daily copies
-     * for keep_for_days (capped by max_backups), monthly copies, pinned
+     * for keep_for_days (capped by max_backups per database), monthly copies, pinned
      * backups, and the run being written before retention prunes. Plus 20%
      * for growth, rounded up. Null when there is no backup to measure yet,
      * or when nothing limits how many backups are kept.
@@ -458,7 +460,7 @@ class BackupStationService
         $keepDays = (int) (config('backup-station.retention.keep_for_days') ?? 0);
         $maxBackups = (int) (config('backup-station.retention.max_backups') ?? 0);
         $monthlyRule = config('backup-station.retention.monthly_keep', []);
-        $monthly = !empty($monthlyRule['enabled']) ? max(0, (int) ($monthlyRule['keep_months'] ?? 0)) : 0;
+        $monthly = !empty($monthlyRule['enabled']) ? max(0, (int) ($monthlyRule['keep_months'] ?? 0)) * $connections : 0;
 
         $pinned = array_filter($entries, fn ($e) => !empty($e['pinned']));
         $pinnedBytes = array_sum(array_map(fn ($e) => (int) $e['size'], $pinned));
@@ -468,7 +470,7 @@ class BackupStationService
         }
         $regular = $keepDays > 0 ? (int) ceil($perDay * $keepDays) : PHP_INT_MAX;
         if ($maxBackups > 0) {
-            $regular = min($regular, max(0, $maxBackups - $monthly - count($pinned)));
+            $regular = min($regular, $maxBackups * $connections);
         }
 
         $count = $regular + $monthly + $perRun;
@@ -549,18 +551,24 @@ class BackupStationService
         foreach (BackupRun::recent($this, (int) ceil($showFailed / 3600)) as $r) {
             if (!empty($r['dismissed'])) continue;
 
+            if (in_array($r['status'] ?? null, BackupRun::ACTIVE, true)) {
+                $r = $this->applyStopRequest($r);
+            }
+
             $updated = strtotime((string) ($r['updated_at'] ?? '')) ?: 0;
             if ($this->runIsStale($r)) {
                 $minutes = max(1, (int) round(($now - $updated) / 60));
-                $r['error'] = ($r['status'] ?? null) === 'queued'
+                $r['error'] = $this->runProcessDied($r)
+                    ? 'The backup process ended before it finished: it was killed, ran out of memory, or php-fpm was reloaded (a deploy does that).'
+                    : (($r['status'] ?? null) === 'queued'
                     ? "No queue worker has picked this backup up for {$minutes} min. Check that a worker runs for the backup queue."
-                    : "No progress for {$minutes} min: the backup process probably died (killed for memory or time, or the server restarted). Check the server and queue logs.";
+                    : "No progress for {$minutes} min: the backup process probably died (killed for memory or time, or the server restarted). Check the server and queue logs.");
                 $r['status'] = 'stale';
             }
 
             $finished = strtotime((string) ($r['finished_at'] ?? '')) ?: $updated;
             $status = $r['status'] ?? 'failed';
-            if ($status === 'success' && $now - $finished > $showSuccess) continue;
+            if (in_array($status, ['success', 'stopped'], true) && $now - $finished > $showSuccess) continue;
             if (in_array($status, ['failed', 'partial', 'stale'], true) && $now - $finished > $showFailed) continue;
 
             $runs[] = $this->compactRun($r);
@@ -603,15 +611,140 @@ class BackupStationService
         return true;
     }
 
+    /** Seconds without progress after which a run being stopped is taken for dead. */
+    protected const STOP_GRACE = 60;
+
+    /**
+     * Stop a waiting or running backup. Databases already backed up are
+     * kept; the one being dumped is dropped and the rest are skipped.
+     */
+    public function stopRun(string $id): bool
+    {
+        $run = BackupRun::find($this, $id);
+        if (!$run || !$run->isActive()) {
+            return false;
+        }
+
+        $run->requestStop();
+
+        // No process to answer yet. The request stays on the disk in case a
+        // worker picks the run up at this very moment.
+        if ($run->data['status'] === 'queued') {
+            $run->finish(null, true);
+        }
+
+        return true;
+    }
+
+    /**
+     * Mark an active run as being stopped. When its process has not answered
+     * or reported anything for a while it is dead, so end the run here.
+     */
+    protected function applyStopRequest(array $data): array
+    {
+        $run = new BackupRun($this, $data);
+        $requested = $run->stopRequestedAt();
+        if ($requested === null) {
+            return $data;
+        }
+
+        $updated = strtotime((string) ($data['updated_at'] ?? '')) ?: 0;
+        if (time() - max($requested, $updated) > self::STOP_GRACE) {
+            $run->finish('The backup process did not answer, so it had probably died already.', true);
+
+            return $run->data;
+        }
+
+        return ['stopping' => true] + $data;
+    }
+
+    /** Its process ran on this server and no longer holds the run lock. */
+    protected function runProcessDied(array $run): bool
+    {
+        return ($run['status'] ?? null) === 'running'
+            && ($run['host'] ?? null) === gethostname()
+            && $this->runLockIsFree();
+    }
+
     protected function runIsStale(array $run): bool
     {
         if (!in_array($run['status'] ?? null, BackupRun::ACTIVE, true)) {
             return false;
         }
+        if ($this->runProcessDied($run)) {
+            return true;
+        }
+
         $updated = strtotime((string) ($run['updated_at'] ?? '')) ?: 0;
         $after = max(60, (int) config('backup-station.progress.stale_after', 600));
 
         return time() - $updated > $after;
+    }
+
+    /**
+     * Duration of each connection's latest successful backup, in ms.
+     *
+     * @return array<string,int>
+     */
+    protected function lastDurations(): array
+    {
+        $latest = [];
+        foreach ($this->loadMetadata() as $e) {
+            $conn = $e['connection'] ?? null;
+            if (!$conn || empty($e['duration_ms']) || ($e['status'] ?? null) !== 'success' || ($e['type'] ?? null) === 'restore') {
+                continue;
+            }
+            if (!isset($latest[$conn]) || strcmp((string) $e['created_at'], (string) $latest[$conn]['created_at']) > 0) {
+                $latest[$conn] = $e;
+            }
+        }
+
+        return array_map(fn ($e) => (int) $e['duration_ms'], $latest);
+    }
+
+    /**
+     * Seconds a running backup still needs, or null when there is nothing to
+     * judge by. Each database is expected to take as long as its last backup,
+     * scaled by how this run compares with those times so far. Databases never
+     * backed up before count as an average one.
+     */
+    protected function remainingSeconds(array $run): ?int
+    {
+        $started = strtotime((string) ($run['started_at'] ?? ''));
+        $connections = $run['connections'] ?? [];
+        if (($run['status'] ?? null) !== 'running' || !$started || !$connections) {
+            return null;
+        }
+
+        $finished = array_filter($connections, fn ($c) => in_array($c['status'] ?? null, ['success', 'failed'], true));
+        // Wall time, so the work between two databases is counted as well.
+        $spent = $finished ? max(array_map(fn ($c) => (int) strtotime((string) ($c['finished_at'] ?? '')), $finished)) - $started : 0;
+
+        $known = array_filter(array_column($connections, 'expected_ms'));
+        if ($known) {
+            $average = array_sum($known) / count($known) / 1000;
+        } elseif ($finished) {
+            $average = $spent / count($finished);
+        } else {
+            return null;
+        }
+
+        $expected = fn (array $c) => !empty($c['expected_ms']) ? $c['expected_ms'] / 1000 : $average;
+        $planned = array_sum(array_map($expected, $finished));
+        $pace = $planned > 0 ? min(5, max(0.2, $spent / $planned)) : 1;
+
+        $left = 0;
+        foreach ($connections as $c) {
+            if (($c['status'] ?? null) === 'pending') {
+                $left += $expected($c) * $pace;
+            } elseif (($c['status'] ?? null) === 'running') {
+                $elapsed = time() - (strtotime((string) ($c['started_at'] ?? '')) ?: time());
+                $left += max(0, $expected($c) * $pace - $elapsed);
+            }
+        }
+
+        // 0 = the last database is taking longer than expected: no honest guess.
+        return $left > 0 ? (int) ceil($left) : null;
     }
 
     /** Replace the per-connection list with counts plus the entries worth showing. */
@@ -634,6 +767,7 @@ class BackupStationService
         }
 
         $r['entry_ids'] = array_values(array_filter(array_column($r['connections'] ?? [], 'entry_id')));
+        $r['remaining_seconds'] = $this->remainingSeconds($r);
         unset($r['connections']);
         $r['counts'] = $counts;
         $r['current_connection'] = $current;
@@ -711,6 +845,134 @@ class BackupStationService
         return BackupRun::enabled() ? BackupRun::create($this, $trigger, $note)->id() : null;
     }
 
+    /* ----- One run at a time ----- */
+
+    /** @var resource|null Held for as long as this process runs a backup. */
+    protected $runLock = null;
+
+    /**
+     * A file lock, because the system frees it the moment the process dies
+     * (killed, out of memory, php-fpm reload): a dead run never blocks the
+     * next one. Kept in storage, not the temp dir, which php-fpm and the
+     * command line may not share.
+     *
+     * @return resource|null null when the file can't be opened
+     */
+    protected function openRunLockFile()
+    {
+        $dir = storage_path('app');
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0755, true);
+        }
+        $path = $dir . '/backup-station-run.lock';
+        // "e": the dump process must not inherit the lock and outlive us with it.
+        $file = @fopen($path, 'ce');
+        if (!is_resource($file)) {
+            return null;
+        }
+        @chmod($path, 0666); // the scheduler and php-fpm may be different users
+
+        return $file;
+    }
+
+    /** False as well when it can't be told. */
+    protected function runLockIsFree(): bool
+    {
+        if (!($file = $this->openRunLockFile())) {
+            return false;
+        }
+        $free = flock($file, LOCK_SH | LOCK_NB);
+        fclose($file);
+
+        return $free;
+    }
+
+    /** The lock covers this server; run records on the shared disk cover the others. */
+    protected function runsOnAnotherServer(): bool
+    {
+        if (!BackupRun::enabled()) {
+            return false;
+        }
+        foreach (BackupRun::recent($this) as $r) {
+            if (($r['status'] ?? null) === 'running'
+                && !empty($r['host']) && $r['host'] !== gethostname()
+                && !$this->runIsStale($r)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Whether a backup is running, or queued and about to. */
+    public function isBackupActive(): bool
+    {
+        foreach (BackupRun::enabled() ? BackupRun::recent($this) : [] as $r) {
+            if (in_array($r['status'] ?? null, BackupRun::ACTIVE, true) && !$this->runIsStale($r)) {
+                return true;
+            }
+        }
+
+        // Not `!runLockIsFree()`: that is also false when the file can't be opened.
+        if (!($file = $this->openRunLockFile())) {
+            return false;
+        }
+        $busy = !flock($file, LOCK_SH | LOCK_NB);
+        fclose($file);
+
+        return $busy;
+    }
+
+    /**
+     * @param bool $wait Wait for the other run to finish (as long as the
+     *                   `timeout` config allows) instead of giving up.
+     *
+     * @throws BackupAlreadyRunningException
+     * @throws BackupStoppedException
+     */
+    protected function acquireRunLock(bool $wait): void
+    {
+        $file = $this->openRunLockFile();
+        // At least a moment: the dashboard holds the lock briefly to look at it.
+        $deadline = microtime(true) + ($wait ? max(1, (int) config('backup-station.timeout', 1800)) : 1);
+
+        while (true) {
+            if ((!$file || flock($file, LOCK_EX | LOCK_NB)) && !$this->runsOnAnotherServer()) {
+                $this->runLock = $file;
+                return;
+            }
+            if ($file) {
+                flock($file, LOCK_UN);
+            }
+            if (microtime(true) >= $deadline) {
+                if ($file) fclose($file);
+                throw new BackupAlreadyRunningException('Another backup is already running. Wait for it to finish or stop it first.');
+            }
+
+            if ($wait) {
+                try {
+                    $this->run?->throwIfStopped();
+                } catch (BackupStoppedException $e) {
+                    if ($file) fclose($file);
+                    throw $e;
+                }
+                $this->run?->runStage('waiting');
+                sleep(2);
+            } else {
+                usleep(100_000);
+            }
+        }
+    }
+
+    protected function releaseRunLock(): void
+    {
+        if (is_resource($this->runLock)) {
+            flock($this->runLock, LOCK_UN);
+            fclose($this->runLock);
+        }
+        $this->runLock = null;
+    }
+
     /**
      * @param string|string[]|null $connection One database, several, or every
      *                                         connection in scope (null).
@@ -720,16 +982,47 @@ class BackupStationService
      *                        without an explicit connection cover everything.
      * @param string|null $runId A run from createRun(); without one, a new
      *                           run is recorded when progress is on.
+     * @param bool $wait Only one backup runs at a time. True waits for the
+     *                   running one, as scheduled runs always do; false
+     *                   throws BackupAlreadyRunningException.
      */
-    public function runBackup(string|array|null $connection = null, ?string $note = null, array $overrides = [], bool $scheduled = false, ?string $runId = null): array
+    public function runBackup(string|array|null $connection = null, ?string $note = null, array $overrides = [], bool $scheduled = false, ?string $runId = null, bool $wait = false): array
     {
         // From the defaults, not the previous run's values: the service is a
         // singleton, so in a long-lived queue worker one run's table
         // selection or format would otherwise carry into the next run.
         $this->runOverrides = array_merge(self::RUN_OVERRIDE_DEFAULTS, $overrides);
         $this->run = $this->openRun($runId, $scheduled, $note);
+        if (($this->run->data['status'] ?? null) === 'stopped') {
+            // Stopped from the dashboard while it waited for a worker.
+            $this->run = null;
+            return [];
+        }
         if ($this->run) {
             $this->armFatalErrorGuard();
+        }
+
+        try {
+            $this->acquireRunLock($wait || $scheduled);
+        } catch (BackupStoppedException) {
+            $this->run->finish(null, true);
+            $this->run->clearStopRequest();
+            $this->run = null;
+            $this->fatalReserve = null;
+
+            return [];
+        } catch (BackupAlreadyRunningException $e) {
+            $this->run?->finish($e->getMessage());
+            $this->run = null;
+            $this->fatalReserve = null;
+            if ($scheduled) {
+                $this->notifier()->send('failure', [
+                    'note' => $note,
+                    'error' => 'The scheduled backup was skipped. ' . $e->getMessage(),
+                    'time' => now()->toDateTimeString(),
+                ]);
+            }
+            throw $e;
         }
 
         try {
@@ -740,15 +1033,17 @@ class BackupStationService
                 ? ($this->run?->id() ?? now()->utc()->format('Ymd-His') . '-' . bin2hex(random_bytes(4)))
                 : null;
 
-            $this->run?->begin($connections, $this->run ? $this->connectionLabels() : []);
+            $this->run?->begin($connections, $this->run ? $this->connectionLabels() : [], $this->run ? $this->lastDurations() : []);
 
             $created = [];
+            $stopped = false;
 
             foreach ($connections as $index => $conn) {
                 $started = microtime(true);
                 $connCfg = $this->connectionConfig($conn);
                 $this->runCurrent = ['index' => $index, 'connection' => $conn, 'config' => $connCfg, 'started' => $started, 'note' => $note];
                 try {
+                    $this->run?->throwIfStopped();
                     if ($this->run) {
                         $estimate = $this->estimateDump($conn, $connCfg);
                         $this->run->connectionStarted($index, $connCfg['driver'] ?? null, $estimate['bytes'], $estimate['tables']);
@@ -765,6 +1060,9 @@ class BackupStationService
                         'size' => $entry['size'] ?? null,
                         'filename' => $entry['filename'] ?? null,
                     ]);
+                } catch (BackupStoppedException) {
+                    $stopped = true;
+                    break;
                 } catch (Throwable $e) {
                     $failedId = $this->recordFailedBackup($conn, $connCfg, $started, $note, $e->getMessage());
                     $this->run?->connectionFinished($index, 'failed', ['error' => $e->getMessage(), 'entry_id' => $failedId]);
@@ -790,6 +1088,13 @@ class BackupStationService
                 }
             }
 
+            if ($stopped) {
+                $this->run->finish(null, true);
+                $this->run->clearStopRequest();
+
+                return $created;
+            }
+
             if ($created === [] && isset($lastError)) {
                 throw $lastError;
             }
@@ -807,6 +1112,8 @@ class BackupStationService
             $this->groupId = null;
             $this->runCurrent = null;
             $this->fatalReserve = null;
+            // Last, so a run still marked as running always holds the lock.
+            $this->releaseRunLock();
         }
     }
 
@@ -1380,6 +1687,7 @@ class BackupStationService
             }
 
             if ($format === 'zip' || $format === 'encrypted-zip') {
+                $this->run?->throwIfStopped();
                 $zippedTemp = $this->newTempPath($filename);
                 $innerName = preg_replace('/\.zip$/i', '', $filename); // ".sql"
                 $this->run?->stage($format === 'encrypted-zip' ? 'encrypting' : 'compressing', (int) filesize($rawTemp));
@@ -1391,6 +1699,9 @@ class BackupStationService
                 $uploadTemp = $zippedTemp;
             }
 
+            // The last point to stop at: past it the file is on the disk and
+            // must get its metadata entry.
+            $this->run?->throwIfStopped();
             $this->run?->stage('saving', (int) filesize($uploadTemp));
             $finalPath = $this->moveIntoStorage($uploadTemp, $filename);
             $size = $this->size($filename);
@@ -1415,7 +1726,7 @@ class BackupStationService
             'status' => 'success',
             'error' => null,
             'pinned' => false,
-            'monthly_keep' => $this->shouldFlagAsMonthlyKeep(),
+            'monthly_keep' => $this->shouldFlagAsMonthlyKeep($connection),
             'archive' => $format,
             'encrypted' => $format === 'encrypted-zip',
         ];
@@ -2022,12 +2333,29 @@ class BackupStationService
 
         $errorBuffer = '';
         $process->start();
-        foreach ($process as $type => $data) {
-            if ($type === Process::OUT) {
-                $writer($data);
-            } else {
-                $errorBuffer .= $data;
+        $idle = 0;
+        try {
+            // Non-blocking, so a dump that prints nothing (e.g. waiting for a
+            // table lock) still reports that it is alive and can be stopped.
+            foreach ($process->getIterator(Process::ITER_NON_BLOCKING) as $type => $data) {
+                $this->run?->throwIfStopped(false);
+                if ($data === '') {
+                    $this->run?->heartbeat();
+                    $idle = min(100, max(1, $idle * 2));
+                    usleep($idle * 1000);
+                    continue;
+                }
+                $idle = 0;
+                if ($type === Process::OUT) {
+                    $writer($data);
+                } else {
+                    $errorBuffer .= $data;
+                }
             }
+            $process->wait();
+        } catch (Throwable $e) {
+            $process->stop(0);
+            throw $e;
         }
 
         if (!$process->isSuccessful()) {
@@ -2087,7 +2415,8 @@ class BackupStationService
         return preg_replace('/[^A-Za-z0-9_\-\.]+/', '_', $value) ?: 'backup';
     }
 
-    protected function shouldFlagAsMonthlyKeep(): bool
+    /** The first successful backup of this database on a configured day. */
+    protected function shouldFlagAsMonthlyKeep(string $connection): bool
     {
         $rule = config('backup-station.retention.monthly_keep', []);
 
@@ -2108,7 +2437,7 @@ class BackupStationService
         $todayKey = now()->format('Y-m-d');
 
         foreach ($this->loadMetadata() as $entry) {
-            if (($entry['status'] ?? null) !== 'success') {
+            if (($entry['status'] ?? null) !== 'success' || ($entry['connection'] ?? null) !== $connection) {
                 continue;
             }
             $created = Carbon::parse($entry['created_at']);
@@ -2747,6 +3076,8 @@ class BackupStationService
             $this->plainZipViaCli($bin, $source, $zipPath, $innerName);
             $this->verifyZip($zipPath);
             return;
+        } catch (BackupStoppedException $e) {
+            throw $e;
         } catch (Throwable $e) {
             // CLI not available or failed — fall back to ZipArchive.
         }
@@ -2783,6 +3114,7 @@ class BackupStationService
                 usleep(500000);
                 $process->checkTimeout();
                 $this->run?->heartbeat();
+                $this->run?->throwIfStopped(false);
             }
             $process->wait();
 
@@ -2790,6 +3122,10 @@ class BackupStationService
                 @unlink($zipPath);
                 throw new RuntimeException('System zip failed: ' . trim($process->getErrorOutput() ?: $process->getOutput()));
             }
+        } catch (BackupStoppedException $e) {
+            $process->stop(0);
+            foreach (glob($zipPath . '*') ?: [] as $f) @unlink($f);
+            throw $e;
         } finally {
             $cleanup();
         }
@@ -3170,48 +3506,46 @@ class BackupStationService
             $byDay[$key] = ($byDay[$key] ?? 0) + 1;
         };
 
-        // 1) Monthly cap — extras beyond keep_months get pruned at next run.
-        if ($monthlyEnabled && $monthlyKeepCount > 0) {
-            $monthly = array_values(array_filter($entries, fn ($e) => !empty($e['monthly_keep']) && ($e['status'] ?? null) === 'success'));
-            foreach (array_slice($monthly, $monthlyKeepCount) as $e) {
-                if (!empty($e['pinned'])) continue;
-                $markDoomed($e, 'monthly cap exceeded');
-            }
+        // Every rule counts per database, so a run over many databases never
+        // pushes out another database's backups.
+        $byConnection = [];
+        foreach ($entries as $e) {
+            $byConnection[(string) ($e['connection'] ?? '')][] = $e;
         }
 
-        // 2) Age-based pruning — entries that will cross the cutoff inside the window.
-        if ($keepDays > 0) {
-            foreach ($entries as $e) {
-                if (!empty($e['pinned'])) continue;
-                if ($monthlyEnabled && !empty($e['monthly_keep'])) continue;
-                if (!empty($e['created_at'])) {
+        foreach ($byConnection as $own) {
+            $isMonthly = fn ($e) => $monthlyEnabled && !empty($e['monthly_keep']);
+
+            // 1) Monthly cap — extras beyond keep_months.
+            if ($monthlyKeepCount > 0) {
+                $monthly = array_values(array_filter($own, fn ($e) => $isMonthly($e) && ($e['status'] ?? null) === 'success'));
+                foreach (array_slice($monthly, $monthlyKeepCount) as $e) {
+                    if (!empty($e['pinned'])) continue;
+                    $markDoomed($e, 'monthly cap exceeded');
+                }
+            }
+
+            // Protected and monthly backups are outside the two rules below.
+            $regular = array_values(array_filter($own, fn ($e) => empty($e['pinned']) && !$isMonthly($e)));
+
+            // 2) Age-based pruning — entries that will cross the cutoff inside the window.
+            if ($keepDays > 0) {
+                foreach ($regular as $e) {
+                    if (empty($e['created_at'])) continue;
                     $expiresAt = \Carbon\Carbon::parse($e['created_at'])->addDays($keepDays);
                     if ($expiresAt->lessThanOrEqualTo($window)) {
                         $markDoomed($e, 'age limit (' . $keepDays . 'd) reached on ' . $expiresAt->toDateString(), $expiresAt);
                     }
                 }
             }
-        }
 
-        // 3) Hard count cap — oldest unprotected entries beyond max_backups.
-        if ($maxBackups > 0 && count($entries) > $maxBackups) {
-            $protected = $unprotected = [];
-            foreach ($entries as $e) {
-                if (!empty($e['pinned']) || ($monthlyEnabled && !empty($e['monthly_keep']))) {
-                    $protected[] = $e;
-                } else {
-                    $unprotected[] = $e;
+            // 3) Count cap — oldest regular entries beyond max_backups.
+            if ($maxBackups > 0) {
+                foreach (array_slice($regular, $maxBackups) as $e) {
+                    $markDoomed($e, 'max copies per database (' . $maxBackups . ') exceeded');
                 }
             }
-            $allowed = max(0, $maxBackups - count($protected));
-            foreach (array_slice($unprotected, $allowed) as $e) {
-                $markDoomed($e, 'max copies (' . $maxBackups . ') exceeded');
-            }
         }
-
-        // 4) Future monthly_keep candidates that will land outside the keep_months
-        //    window — only relevant when adding a new monthly snapshot tomorrow,
-        //    so we skip predicting that here for simplicity.
 
         ksort($byDay);
 
@@ -3222,77 +3556,13 @@ class BackupStationService
         ];
     }
 
+    /** Delete what the retention rules (see forecastRetention()) no longer keep. */
     public function applyRetentionPolicy(): array
     {
         $deleted = [];
-        $entries = $this->loadMetadata();
-
-        usort($entries, fn ($a, $b) => strcmp($b['created_at'] ?? '', $a['created_at'] ?? ''));
-
-        $maxBackups = (int) (config('backup-station.retention.max_backups') ?? 0);
-        $keepDays = (int) (config('backup-station.retention.keep_for_days') ?? 0);
-        $monthlyRule = config('backup-station.retention.monthly_keep', []);
-        $monthlyEnabled = !empty($monthlyRule['enabled']);
-        $monthlyKeepCount = (int) ($monthlyRule['keep_months'] ?? 0);
-
-        if ($monthlyEnabled && $monthlyKeepCount > 0) {
-            $monthlyEntries = array_values(array_filter(
-                $entries,
-                fn ($e) => !empty($e['monthly_keep']) && ($e['status'] ?? null) === 'success'
-            ));
-
-            if (count($monthlyEntries) > $monthlyKeepCount) {
-                $surplus = array_slice($monthlyEntries, $monthlyKeepCount);
-                foreach ($surplus as $entry) {
-                    if (!empty($entry['pinned'])) {
-                        continue;
-                    }
-                    $this->deleteBackup($entry['id']);
-                    $deleted[] = $entry['id'];
-                }
-                $entries = $this->loadMetadata();
-                usort($entries, fn ($a, $b) => strcmp($b['created_at'] ?? '', $a['created_at'] ?? ''));
-            }
-        }
-
-        if ($keepDays > 0) {
-            $cutoff = now()->subDays($keepDays);
-            foreach ($entries as $entry) {
-                if (!empty($entry['pinned'])) {
-                    continue;
-                }
-                if ($monthlyEnabled && !empty($entry['monthly_keep'])) {
-                    continue;
-                }
-                $created = Carbon::parse($entry['created_at'] ?? null);
-                if ($created->lt($cutoff)) {
-                    $this->deleteBackup($entry['id']);
-                    $deleted[] = $entry['id'];
-                }
-            }
-            $entries = $this->loadMetadata();
-            usort($entries, fn ($a, $b) => strcmp($b['created_at'] ?? '', $a['created_at'] ?? ''));
-        }
-
-        if ($maxBackups > 0 && count($entries) > $maxBackups) {
-            $protected = [];
-            $unprotected = [];
-
-            foreach ($entries as $entry) {
-                if (!empty($entry['pinned']) || ($monthlyEnabled && !empty($entry['monthly_keep']))) {
-                    $protected[] = $entry;
-                } else {
-                    $unprotected[] = $entry;
-                }
-            }
-
-            $allowedUnprotected = max(0, $maxBackups - count($protected));
-            $surplus = array_slice($unprotected, $allowedUnprotected);
-
-            foreach ($surplus as $entry) {
-                $this->deleteBackup($entry['id']);
-                $deleted[] = $entry['id'];
-            }
+        foreach ($this->forecastRetention(0)['entries'] as $entry) {
+            $this->deleteBackup($entry['id']);
+            $deleted[] = $entry['id'];
         }
 
         return $deleted;

@@ -89,6 +89,10 @@ return [
         'connection' => env('BACKUP_STATION_QUEUE_CONNECTION'),
         // When null, the configured connection's default queue is used.
         'queue' => env('BACKUP_STATION_QUEUE_NAME'),
+        // Seconds a whole run may take on the worker (every database, plus
+        // waiting for a running backup). The queue connection's `retry_after`
+        // must be longer, or a second worker picks the same job up.
+        'timeout' => (int) env('BACKUP_STATION_QUEUE_TIMEOUT', 7200),
         // When the queue is disabled, run dashboard backups after the HTTP
         // response is sent instead of inside the request. Prevents gateway
         // timeouts (Cloudflare 504 / nginx) when backing up many databases.
@@ -337,8 +341,9 @@ return [
     | retention policy runs and old backups are removed.
     |
     | max_backups:
-    |     Hard cap on the total number of backup files. Oldest backups are
-    |     deleted first. Set to 0 (or null) to disable this cap.
+    |     Most backups kept for EACH database. Oldest backups are deleted
+    |     first; monthly and protected backups are not counted. Set to 0
+    |     (or null) to disable this cap.
     |
     | keep_for_days:
     |     Backups older than this many days are deleted — UNLESS they fall
@@ -346,7 +351,8 @@ return [
     |     Set to 0 to disable age-based pruning.
     |
     | monthly_keep:
-    |     Keep one backup per month from the configured day-of-month.
+    |     Keep one backup of EACH database per month from the configured
+    |     day-of-month.
     |     Useful for long-term archival without keeping every daily backup.
     |
     |     enabled:    Toggle the rule.
@@ -354,8 +360,8 @@ return [
     |                 (e.g. 1) or an array of days (e.g. [1, 15, 28]). The
     |                 first successful backup matching ANY listed day is
     |                 preserved per (year-month, day) pair.
-    |     keep_months: Number of monthly snapshots to retain. Older monthly
-    |                  snapshots beyond this count are pruned.
+    |     keep_months: Number of monthly snapshots to retain per database.
+    |                  Older ones beyond this count are pruned.
     |
     */
     'retention' => [
